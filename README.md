@@ -17,11 +17,12 @@ Type one website, get two strictly separate checks plus saved timestamped eviden
 ## Usage
 ```bash
 python3 lock_check.py google.com wikipedia.org
+python3 lock_check.py --targets-file sites.txt
 python3 lock_check.py --json google.com
 python3 -m unittest -v test_lock_check.py
 ```
 
-Raw served PEM chains and full JSON evidence receipts are saved under `evidence/` with UTC timestamps.
+Raw served PEM chains, per-site JSON receipts, and per-run summary receipts (`run_summary_<utc>.json`: elapsed time, sites checked, unresolved count, column counts, `0` LLM calls) are saved under `evidence/` with UTC timestamps.
 
 ## Primary Sources
 - Chrome Root Program announcement (CCADB public list, Dec 3, 2026): `https://groups.google.com/a/ccadb.org/g/public/c/E4M_IG6VT_o`

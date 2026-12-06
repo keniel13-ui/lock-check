@@ -32,6 +32,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -753,6 +754,7 @@ def check_site(
     timeout: int = 15,
 ) -> dict[str, Any]:
     host, port = normalize_target(raw_target, default_port=default_port)
+    t0 = time.monotonic()
     now_utc = dt.datetime.now(dt.timezone.utc)
     ts_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     ts_file = now_utc.strftime("%Y%m%dT%H%M%SZ")
@@ -786,11 +788,13 @@ def check_site(
     col2 = probe_pq_kex(
         host, port, openssl_bin, timeout, baseline_protocol=base_proto
     )
+    elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
 
     record: dict[str, Any] = {
         "host": host,
         "port": port,
         "checked_at_utc": ts_iso,
+        "elapsed_ms": elapsed_ms,
         "openssl_binary": openssl_bin,
         "openssl_version": openssl_version,
         "column1_chrome_2027_03_15": {
@@ -850,11 +854,108 @@ def format_plain(record: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def load_targets_file(path: Path) -> list[str]:
+    """Load one target per line from a text file, ignoring blanks and # comments."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Targets file not found: {path}")
+    targets: list[str] = []
+    seen: set[str] = set()
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        key = line.lower()
+        if key not in seen:
+            seen.add(key)
+            targets.append(line)
+    return targets
+
+
+def build_run_summary(
+    results: list[dict[str, Any]],
+    *,
+    elapsed_seconds: float,
+    run_at_utc: str,
+    summary_file: str,
+) -> dict[str, Any]:
+    """Compute deterministic per-run telemetry across all checked sites."""
+    c1_counts = {"affected": 0, "not affected": 0, "unresolved": 0}
+    c2_counts = {"yes": 0, "no": 0, "unknown": 0}
+    unresolved_hosts: list[str] = []
+    rows: list[dict[str, Any]] = []
+
+    for r in results:
+        v1 = r["column1_chrome_2027_03_15"]["verdict"]
+        v2 = r["column2_pq_tls13_x25519mlkem768"]["verdict"]
+        c1_counts[v1] = c1_counts.get(v1, 0) + 1
+        c2_counts[v2] = c2_counts.get(v2, 0) + 1
+        if v1 == "unresolved":
+            unresolved_hosts.append(r["host"])
+        dc = r["column1_chrome_2027_03_15"].get("deciding_cert")
+        rows.append(
+            {
+                "host": r["host"],
+                "port": r["port"],
+                "checked_at_utc": r["checked_at_utc"],
+                "elapsed_ms": r.get("elapsed_ms"),
+                "chrome_2027_03_15": v1,
+                "deciding_subject": dc["subject"] if dc else None,
+                "deciding_key": dc["key"] if dc else None,
+                "pq_tls13_x25519mlkem768": v2,
+                "pq_group": r["column2_pq_tls13_x25519mlkem768"].get("negotiated_group"),
+                "raw_chain_file": r["raw_chain_file"],
+                "receipt_file": r["receipt_file"],
+            }
+        )
+
+    return {
+        "run_at_utc": run_at_utc,
+        "elapsed_seconds": round(elapsed_seconds, 3),
+        "sites_checked": len(results),
+        "unresolved_count": c1_counts["unresolved"],
+        "unresolved_hosts": unresolved_hosts,
+        "column1_counts": c1_counts,
+        "column2_counts": c2_counts,
+        "llm_calls": 0,
+        "summary_file": summary_file,
+        "sites": rows,
+    }
+
+
+def format_run_summary(summary: dict[str, Any]) -> str:
+    c1 = summary["column1_counts"]
+    c2 = summary["column2_counts"]
+    lines = [
+        f"RUN SUMMARY [{summary['run_at_utc']}]",
+        (
+            f"  Sites checked: {summary['sites_checked']} | "
+            f"Elapsed: {summary['elapsed_seconds']}s | "
+            f"Unresolved: {summary['unresolved_count']}"
+        ),
+        (
+            f"  Chrome 2027-03-15: affected={c1['affected']}, "
+            f"not_affected={c1['not affected']}, unresolved={c1['unresolved']}"
+        ),
+        (
+            f"  PQ TLS 1.3 (X25519MLKEM768): yes={c2['yes']}, "
+            f"no={c2['no']}, unknown={c2['unknown']}"
+        ),
+        f"  Summary receipt: {summary['summary_file']}",
+    ]
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="LOCK CHECK v0: Chrome March 15, 2027 P-256 CA check + TLS 1.3 ML-KEM probe."
     )
-    parser.add_argument("hosts", nargs="+", help="One or more websites (hostname, host:port, or URL).")
+    parser.add_argument("hosts", nargs="*", help="One or more websites (hostname, host:port, or URL).")
+    parser.add_argument(
+        "--targets-file",
+        type=Path,
+        default=None,
+        help="Optional newline-separated file of target websites (# comments and blank lines ignored).",
+    )
     parser.add_argument("--port", type=int, default=443, help="Default TCP port (default: 443).")
     parser.add_argument("--timeout", type=int, default=15, help="Per-probe timeout seconds (default: 15).")
     parser.add_argument(
@@ -871,15 +972,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="Output JSON instead of plain text.")
     args = parser.parse_args(argv)
 
+    targets: list[str] = []
+    if args.targets_file is not None:
+        try:
+            targets.extend(load_targets_file(args.targets_file))
+        except OSError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+    for h in args.hosts:
+        if h.strip() and h.strip().lower() not in {t.lower() for t in targets}:
+            targets.append(h.strip())
+
+    if not targets:
+        parser.error("Provide at least one host or --targets-file.")
+
     try:
         openssl_version, ca_file = verify_openssl_binary(args.openssl)
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
+    run_t0 = time.monotonic()
+    run_now = dt.datetime.now(dt.timezone.utc)
+    run_iso = run_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    run_stamp = run_now.strftime("%Y%m%dT%H%M%SZ")
+
     trust_index = load_trust_store_index(args.openssl, ca_file)
     results = []
-    for raw_host in args.hosts:
+    for raw_host in targets:
         results.append(
             check_site(
                 raw_host,
@@ -892,10 +1012,22 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
 
+    elapsed_seconds = time.monotonic() - run_t0
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    summary_path = (args.out_dir / f"run_summary_{run_stamp}.json").resolve()
+    summary = build_run_summary(
+        results,
+        elapsed_seconds=elapsed_seconds,
+        run_at_utc=run_iso,
+        summary_file=str(summary_path),
+    )
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
     if args.json:
-        print(json.dumps(results if len(results) > 1 else results[0], indent=2))
+        print(json.dumps({"run_summary": summary, "results": results}, indent=2))
     else:
         print("\n\n".join(format_plain(r) for r in results))
+        print("\n" + format_run_summary(summary))
     return 0
 
 

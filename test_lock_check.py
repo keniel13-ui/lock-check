@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -271,6 +272,74 @@ class LockCheckTests(unittest.TestCase):
         self.assertEqual(lc.normalize_target("google.com"), ("google.com", 443))
         self.assertEqual(lc.normalize_target("https://wikipedia.org/wiki/Main_Page"), ("wikipedia.org", 443))
         self.assertEqual(lc.normalize_target("example.com:8443"), ("example.com", 8443))
+
+    def test_load_targets_file_strips_comments_blanks_and_dupes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "sites.txt"
+            p.write_text(
+                "# header comment\n\ngoogle.com\nwikipedia.org # inline note\nGOOGLE.COM\n  github.com  \n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                lc.load_targets_file(p),
+                ["google.com", "wikipedia.org", "github.com"],
+            )
+
+    def test_build_run_summary_counts_elapsed_and_unresolved(self) -> None:
+        fake_results = [
+            {
+                "host": "google.com",
+                "port": 443,
+                "checked_at_utc": "2026-12-06T17:00:00Z",
+                "elapsed_ms": 310.2,
+                "column1_chrome_2027_03_15": {
+                    "verdict": "affected",
+                    "deciding_cert": {"subject": "CN=WE2", "key": "ECDSA P-256 (prime256v1)"},
+                },
+                "column2_pq_tls13_x25519mlkem768": {"verdict": "yes", "negotiated_group": "X25519MLKEM768"},
+                "raw_chain_file": "/tmp/g.pem",
+                "receipt_file": "/tmp/g.json",
+            },
+            {
+                "host": "wikipedia.org",
+                "port": 443,
+                "checked_at_utc": "2026-12-06T17:00:01Z",
+                "elapsed_ms": 280.4,
+                "column1_chrome_2027_03_15": {
+                    "verdict": "not affected",
+                    "deciding_cert": {"subject": "CN=YE2", "key": "ECDSA P-384 (secp384r1)"},
+                },
+                "column2_pq_tls13_x25519mlkem768": {"verdict": "no", "negotiated_group": "X25519"},
+                "raw_chain_file": "/tmp/w.pem",
+                "receipt_file": "/tmp/w.json",
+            },
+            {
+                "host": "bad.invalid",
+                "port": 443,
+                "checked_at_utc": "2026-12-06T17:00:02Z",
+                "elapsed_ms": 50.0,
+                "column1_chrome_2027_03_15": {"verdict": "unresolved", "deciding_cert": None},
+                "column2_pq_tls13_x25519mlkem768": {"verdict": "unknown", "negotiated_group": None},
+                "raw_chain_file": "/tmp/b.pem",
+                "receipt_file": "/tmp/b.json",
+            },
+        ]
+        summary = lc.build_run_summary(
+            fake_results,
+            elapsed_seconds=1.23456,
+            run_at_utc="2026-12-06T17:00:00Z",
+            summary_file="/tmp/run_summary.json",
+        )
+        self.assertEqual(summary["sites_checked"], 3)
+        self.assertEqual(summary["elapsed_seconds"], 1.235)
+        self.assertEqual(summary["unresolved_count"], 1)
+        self.assertEqual(summary["unresolved_hosts"], ["bad.invalid"])
+        self.assertEqual(summary["column1_counts"], {"affected": 1, "not affected": 1, "unresolved": 1})
+        self.assertEqual(summary["column2_counts"], {"yes": 1, "no": 1, "unknown": 1})
+        self.assertEqual(summary["llm_calls"], 0)
+        text = lc.format_run_summary(summary)
+        self.assertIn("Sites checked: 3", text)
+        self.assertIn("Unresolved: 1", text)
 
 
 if __name__ == "__main__":
