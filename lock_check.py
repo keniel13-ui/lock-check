@@ -2,7 +2,7 @@
 """
 LOCK CHECK v0 — Chrome March 15, 2027 ECDSA P-256 CA checker + TLS 1.3 ML-KEM probe.
 
-Contract source: /Users/kenielmaldonado/agent_outputs/AETHAR_1365_LOCKCHECK_RULE_2026-12-05.md
+Rule announcement: https://blog.google/security/keeping-https-connections-safe-in-chrome/
 Primary sources:
   - Chrome Root Program (CCADB public list, Dec 3, 2026):
     https://groups.google.com/a/ccadb.org/g/public/c/E4M_IG6VT_o
