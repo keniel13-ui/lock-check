@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import lock_check as lc
 
@@ -340,6 +342,49 @@ class LockCheckTests(unittest.TestCase):
         text = lc.format_run_summary(summary)
         self.assertIn("Sites checked: 3", text)
         self.assertIn("Unresolved: 1", text)
+
+    def test_pq_probe_failed_handshake_null_group_tls12_baseline_not_null(self) -> None:
+        # Exact OpenSSL 3.6.3 output shape from mastercard.com / treasury.gov (TLSv1.2-only)
+        failed_out = (
+            "CONNECTED(00000005)\n"
+            "---\n"
+            "Negotiated TLS1.3 group: <NULL>\n"
+            "New, (NONE), Cipher is (NONE)\n"
+            "Protocol: TLSv1.3\n"
+        )
+        failed_err = (
+            "00A1F55CF87F0000:error:0A000410:SSL routines:ssl3_read_bytes:"
+            "ssl/tls alert handshake failure:ssl/record/rec_layer_s3.c:918:SSL alert number 40\n"
+        )
+        fake_proc = subprocess.CompletedProcess(
+            args=["openssl"], returncode=1, stdout=failed_out, stderr=failed_err
+        )
+        with mock.patch("lock_check.subprocess.run", return_value=fake_proc):
+            res = lc.probe_pq_kex(
+                "treasury.gov", 443, "/usr/local/opt/openssl@3/bin/openssl", 10, baseline_protocol="TLSv1.2"
+            )
+        self.assertEqual(res.verdict, "no")
+        self.assertEqual(res.protocol, "TLSv1.2")
+        self.assertIsNone(res.negotiated_group)
+        self.assertIn("TLSv1.2", res.detail)
+
+    def test_pq_probe_failed_handshake_null_group_tls13_baseline_is_unknown(self) -> None:
+        failed_out = (
+            "CONNECTED(00000005)\n"
+            "---\n"
+            "Negotiated TLS1.3 group: <NULL>\n"
+            "New, (NONE), Cipher is (NONE)\n"
+            "Protocol: TLSv1.3\n"
+        )
+        fake_proc = subprocess.CompletedProcess(
+            args=["openssl"], returncode=1, stdout=failed_out, stderr="SSL alert number 40\n"
+        )
+        with mock.patch("lock_check.subprocess.run", return_value=fake_proc):
+            res = lc.probe_pq_kex(
+                "middlebox.test", 443, "/usr/local/opt/openssl@3/bin/openssl", 10, baseline_protocol="TLSv1.3"
+            )
+        self.assertEqual(res.verdict, "unknown")
+        self.assertIsNone(res.negotiated_group)
 
 
 if __name__ == "__main__":

@@ -690,26 +690,28 @@ def probe_pq_kex(
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
     m_proto = re.search(r"^\s*Protocol\s*:\s*([^\s\n]+)", combined, re.M)
     protocol = m_proto.group(1).strip() if m_proto else None
+    handshake_failed = bool(re.search(r"Cipher\s+is\s+\(NONE\)", combined))
 
     m_tls13_grp = re.search(r"^\s*Negotiated TLS1\.3 group:\s*([^\s\n]+)", combined, re.M)
     m_temp_key = re.search(r"^\s*Peer Temp Key:\s*([^\n]+)", combined, re.M)
 
-    if protocol == "TLSv1.3":
+    if protocol == "TLSv1.3" and not handshake_failed:
         if m_tls13_grp:
             grp = m_tls13_grp.group(1).strip()
-            if grp == PQ_TARGET_GROUP:
+            if grp.upper() not in {"<NULL>", "NONE"}:
+                if grp == PQ_TARGET_GROUP:
+                    return Column2Result(
+                        verdict="yes",
+                        protocol=protocol,
+                        negotiated_group=grp,
+                        detail=f"Negotiated {grp} in TLSv1.3",
+                    )
                 return Column2Result(
-                    verdict="yes",
+                    verdict="no",
                     protocol=protocol,
                     negotiated_group=grp,
-                    detail=f"Negotiated {grp} in TLSv1.3",
+                    detail=f"Negotiated {grp} instead of {PQ_TARGET_GROUP}",
                 )
-            return Column2Result(
-                verdict="no",
-                protocol=protocol,
-                negotiated_group=grp,
-                detail=f"Negotiated {grp} instead of {PQ_TARGET_GROUP}",
-            )
         if m_temp_key:
             temp_desc = m_temp_key.group(1).strip()
             grp = temp_desc.split(",", 1)[0].strip()
@@ -737,7 +739,7 @@ def probe_pq_kex(
 
     return Column2Result(
         verdict="unknown",
-        protocol=protocol,
+        protocol=None if handshake_failed else protocol,
         negotiated_group=None,
         detail="TLSv1.3 PQ probe handshake did not complete",
     )
