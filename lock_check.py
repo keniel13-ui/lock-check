@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-LOCK CHECK v0 — Chrome March 15, 2027 ECDSA P-256 CA checker + TLS 1.3 ML-KEM probe.
+LOCK CHECK v0.2 — Chrome March 15, 2027 ECDSA P-256 CA checker + TLS 1.3 ML-KEM probe
++ deterministic website platform detector (HTTP headers + DNS CNAME, 0 AI calls).
 
 Rule announcement: https://blog.google/security/keeping-https-connections-safe-in-chrome/
 Primary sources:
@@ -20,6 +21,11 @@ Rules:
   2. Column 2 (Post-quantum key exchange, strictly separate from Column 1):
      - Independent TLS 1.3 handshake offering X25519MLKEM768 (with classical fallback).
      - Reports "yes" / "no" / "unknown". Never blended into Column 1.
+  3. Platform column & Owner line (deterministic, read-only, 0 AI calls):
+     - Detects website platform strictly from HTTP response headers and DNS CNAME.
+     - Marks custom_domain vs platform_subdomain.
+     - No unambiguous evidence = "unknown". Never guesses.
+     - Plain-English owner line for affected, not affected, and unresolved.
 """
 
 from __future__ import annotations
@@ -27,9 +33,11 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime as dt
+import http.client
 import json
 import os
 import re
+import ssl
 import subprocess
 import sys
 import time
@@ -103,6 +111,395 @@ class Column2Result:
     protocol: str | None
     negotiated_group: str | None
     detail: str
+
+
+@dataclasses.dataclass
+class PlatformResult:
+    platform: str  # Detected platform name or "unknown" (never guessed)
+    domain_type: str  # "custom_domain" | "platform_subdomain"
+    evidence: list[str]
+    cnames: list[str]
+    http_status: int | None
+    probe_error: str | None = None
+
+
+PLATFORM_SUBDOMAIN_SUFFIXES: tuple[tuple[str, str], ...] = (
+    (".wixsite.com", "Wix"),
+    (".squarespace.com", "Squarespace"),
+    (".myshopify.com", "Shopify"),
+    (".godaddysites.com", "GoDaddy Website Builder"),
+    (".wordpress.com", "WordPress.com"),
+    (".wpcomstaging.com", "WordPress.com"),
+    (".webflow.io", "Webflow"),
+    (".square.site", "Square Online"),
+    (".multiscreensite.com", "Duda"),
+    (".dudaone.com", "Duda"),
+    (".dudamobile.com", "Duda"),
+    (".weebly.com", "Weebly"),
+    (".weeblysite.com", "Weebly"),
+)
+
+PLATFORM_EXACT_HOSTS: dict[str, str] = {
+    "sites.google.com": "Google Sites",
+}
+
+OWNER_LINE_NOT_AFFECTED = "Nothing to do."
+OWNER_LINE_UNRESOLVED = "We couldn't read your full certificate chain. That is not a pass."
+
+
+def _match_suffix(host: str, suffix: str) -> bool:
+    """True when host is strictly a subdomain under suffix (e.g. a.wixsite.com, not wixsite.com)."""
+    h = host.strip().lower().rstrip(".")
+    return h.endswith(suffix) and len(h) > len(suffix)
+
+
+def classify_domain_type(host: str) -> str:
+    """Return 'platform_subdomain' for known platform-hosted subdomains, else 'custom_domain'."""
+    h = host.strip().lower().rstrip(".")
+    if h in PLATFORM_EXACT_HOSTS:
+        return "platform_subdomain"
+    for suffix, _ in PLATFORM_SUBDOMAIN_SUFFIXES:
+        if _match_suffix(h, suffix):
+            return "platform_subdomain"
+    return "custom_domain"
+
+
+def _normalize_headers(
+    headers: dict[str, list[str]] | dict[str, str] | list[tuple[str, str]],
+) -> dict[str, list[str]]:
+    """Normalize HTTP headers to lowercase keys with list[str] values (preserving duplicates)."""
+    out: dict[str, list[str]] = {}
+    if isinstance(headers, list):
+        for k, v in headers:
+            out.setdefault(k.strip().lower(), []).append(v.strip())
+        return out
+    for k, v in headers.items():
+        kl = k.strip().lower()
+        if isinstance(v, list):
+            out.setdefault(kl, []).extend(str(item).strip() for item in v if str(item).strip())
+        elif v is not None and str(v).strip():
+            out.setdefault(kl, []).append(str(v).strip())
+    return out
+
+
+def detect_platform_from_signals(
+    host: str,
+    cnames: list[str],
+    headers: dict[str, list[str]] | dict[str, str] | list[tuple[str, str]],
+) -> tuple[str, list[str]]:
+    """
+    Deterministically detect website platform strictly from HTTP response headers
+    and DNS CNAME records (0 AI calls).
+
+    Returns (platform_name, evidence_list).
+    Returns ("unknown", []) whenever there is no unambiguous evidence — never guesses.
+    """
+    h = host.strip().lower().rstrip(".")
+    norm_cnames = [c.strip().lower().rstrip(".") for c in cnames if c and c.strip()]
+    hdrs = _normalize_headers(headers)
+    has_live_signal = bool(hdrs or norm_cnames)
+
+    def hvals(name: str) -> list[str]:
+        return hdrs.get(name.lower(), [])
+
+    matches: dict[str, list[str]] = {}
+
+    def add(platform: str, sig: str) -> None:
+        bucket = matches.setdefault(platform, [])
+        if sig not in bucket:
+            bucket.append(sig)
+
+    # --- 1. Wix ---
+    for c in norm_cnames:
+        if _match_suffix(c, ".wixdns.net") or _match_suffix(c, ".wixsite.com"):
+            add("Wix", f"cname: {c}")
+    for val in hvals("x-wix-request-id"):
+        add("Wix", f"header: x-wix-request-id={val}")
+    if has_live_signal and _match_suffix(h, ".wixsite.com"):
+        add("Wix", f"subdomain: {h}")
+
+    # --- 2. Squarespace ---
+    for c in norm_cnames:
+        if _match_suffix(c, ".squarespace.com"):
+            add("Squarespace", f"cname: {c}")
+    for val in hvals("server"):
+        if val.lower() == "squarespace":
+            add("Squarespace", f"header: server={val}")
+    if hvals("x-contextid") and any("crumb=" in ck.lower() for ck in hvals("set-cookie")):
+        add("Squarespace", f"header: x-contextid={hvals('x-contextid')[0]} + set-cookie crumb=")
+    if has_live_signal and _match_suffix(h, ".squarespace.com"):
+        add("Squarespace", f"subdomain: {h}")
+
+    # --- 3. Shopify ---
+    for c in norm_cnames:
+        if _match_suffix(c, ".myshopify.com"):
+            add("Shopify", f"cname: {c}")
+    for val in hvals("powered-by"):
+        if val.lower() == "shopify":
+            add("Shopify", f"header: powered-by={val}")
+    for key in ("x-shopid", "x-shopify-stage"):
+        for val in hvals(key):
+            add("Shopify", f"header: {key}={val}")
+    if any("_shopify_" in ck.lower() for ck in hvals("set-cookie")):
+        add("Shopify", "header: set-cookie contains _shopify_")
+    if has_live_signal and _match_suffix(h, ".myshopify.com"):
+        add("Shopify", f"subdomain: {h}")
+
+    # --- 4. GoDaddy Website Builder ---
+    for c in norm_cnames:
+        if _match_suffix(c, ".godaddysites.com"):
+            add("GoDaddy Website Builder", f"cname: {c}")
+    dps_servers = [v for v in hvals("server") if v.lower().startswith("dps/")]
+    has_dps_cookie = any("dps_site_id=" in ck.lower() for ck in hvals("set-cookie"))
+    has_godaddy_csp = any("godaddy.com" in csp.lower() for csp in hvals("content-security-policy"))
+    if dps_servers and (has_dps_cookie or has_godaddy_csp):
+        add("GoDaddy Website Builder", f"header: server={dps_servers[0]}")
+        if has_dps_cookie:
+            add("GoDaddy Website Builder", "header: set-cookie contains dps_site_id=")
+        if has_godaddy_csp:
+            add("GoDaddy Website Builder", "header: content-security-policy references godaddy.com")
+    elif has_dps_cookie and has_godaddy_csp:
+        add("GoDaddy Website Builder", "header: set-cookie contains dps_site_id=")
+        add("GoDaddy Website Builder", "header: content-security-policy references godaddy.com")
+    if has_live_signal and _match_suffix(h, ".godaddysites.com"):
+        add("GoDaddy Website Builder", f"subdomain: {h}")
+
+    # --- 5. WordPress.com ---
+    for c in norm_cnames:
+        if _match_suffix(c, ".wordpress.com") or _match_suffix(c, ".wpcomstaging.com"):
+            add("WordPress.com", f"cname: {c}")
+    for val in hvals("host-header"):
+        if val.lower() == "wordpress.com":
+            add("WordPress.com", f"header: host-header={val}")
+    for val in hvals("server-timing"):
+        if "a8c-cdn" in val.lower():
+            add("WordPress.com", "header: server-timing contains a8c-cdn")
+    for val in hvals("x-hacker"):
+        if "a8c.com" in val.lower() or "automattic.com" in val.lower():
+            add("WordPress.com", "header: x-hacker references a8c.com/automattic.com")
+    for val in hvals("x-powered-by"):
+        vl = val.lower()
+        if "wordpress.com" in vl or "wordpress vip" in vl:
+            add("WordPress.com", f"header: x-powered-by={val}")
+    for val in hvals("link"):
+        if "public-api.wordpress.com" in val.lower():
+            add("WordPress.com", "header: link references public-api.wordpress.com")
+    if has_live_signal and (_match_suffix(h, ".wordpress.com") or _match_suffix(h, ".wpcomstaging.com")):
+        add("WordPress.com", f"subdomain: {h}")
+
+    # --- 6. Webflow ---
+    for c in norm_cnames:
+        if _match_suffix(c, ".webflow.com") or _match_suffix(c, ".webflow.io"):
+            add("Webflow", f"cname: {c}")
+    for val in hvals("x-wf-region"):
+        add("Webflow", f"header: x-wf-region={val}")
+    for hk, hvs in hdrs.items():
+        if hk.startswith("x-webflow-") and hvs:
+            add("Webflow", f"header: {hk}={hvs[0]}")
+    for val in hvals("server"):
+        if val.lower() == "webflow":
+            add("Webflow", f"header: server={val}")
+    if has_live_signal and _match_suffix(h, ".webflow.io"):
+        add("Webflow", f"subdomain: {h}")
+
+    # --- 7. Google Sites ---
+    has_sites_viewer = any(
+        "sites-viewer-frontend" in v.lower() for v in hvals("reporting-endpoints")
+    )
+    if has_sites_viewer:
+        add("Google Sites", "header: reporting-endpoints contains sites-viewer-frontend")
+        for c in norm_cnames:
+            if c == "ghs.googlehosted.com" or _match_suffix(c, ".googlehosted.com"):
+                add("Google Sites", f"cname: {c}")
+    elif h == "sites.google.com" and any(v.lower() in {"gse", "esf"} for v in hvals("server")):
+        add("Google Sites", f"host: {h}")
+        add("Google Sites", f"header: server={hvals('server')[0]}")
+
+    # --- 8. Duda ---
+    for c in norm_cnames:
+        if (
+            _match_suffix(c, ".multiscreensite.com")
+            or _match_suffix(c, ".dudaone.com")
+            or _match_suffix(c, ".dudamobile.com")
+            or c == "alias.duda.co"
+        ):
+            add("Duda", f"cname: {c}")
+    has_d_cache = bool(hvals("d-cache"))
+    has_d_geo = bool(hvals("d-geo"))
+    has_duda_cdn = any(
+        "cdn-website.com" in v.lower()
+        for v in (*hvals("link"), *hvals("speculation-rules"))
+    )
+    if has_d_cache and (has_d_geo or has_duda_cdn):
+        add("Duda", f"header: d-cache={hvals('d-cache')[0]}")
+        if has_d_geo:
+            add("Duda", f"header: d-geo={hvals('d-geo')[0]}")
+        if has_duda_cdn:
+            add("Duda", "header: link/speculation-rules references cdn-website.com")
+    for val in hvals("d-on-d"):
+        if val.lower() == "true":
+            add("Duda", "header: d-on-d=true")
+    for hk, hvs in hdrs.items():
+        if hk.startswith("x-duda-") and hvs:
+            add("Duda", f"header: {hk}={hvs[0]}")
+    if has_live_signal and (
+        _match_suffix(h, ".multiscreensite.com")
+        or _match_suffix(h, ".dudaone.com")
+        or _match_suffix(h, ".dudamobile.com")
+    ):
+        add("Duda", f"subdomain: {h}")
+
+    # --- 9. Square Online & Weebly (shared *.intern.weebly.net backend) ---
+    is_square_sub = _match_suffix(h, ".square.site") or any(
+        _match_suffix(c, ".square.site") for c in norm_cnames
+    )
+    is_weebly_sub = (
+        _match_suffix(h, ".weebly.com")
+        or _match_suffix(h, ".weeblysite.com")
+        or any(
+            _match_suffix(c, ".weebly.com") or _match_suffix(c, ".weeblysite.com")
+            for c in norm_cnames
+        )
+    )
+    weebly_x_hosts = [
+        v for v in hvals("x-host") if _match_suffix(v, ".intern.weebly.net")
+    ]
+    weebly_prefixed = [
+        f"header: {hk}={hvs[0]}" for hk, hvs in hdrs.items() if hk.startswith("x-weebly-") and hvs
+    ]
+    has_weebly_edge = bool(weebly_x_hosts or weebly_prefixed)
+
+    if is_square_sub and (has_weebly_edge or has_live_signal):
+        if _match_suffix(h, ".square.site"):
+            add("Square Online", f"subdomain: {h}")
+        for c in norm_cnames:
+            if _match_suffix(c, ".square.site"):
+                add("Square Online", f"cname: {c}")
+        for xh in weebly_x_hosts:
+            add("Square Online", f"header: x-host={xh}")
+        for sig in weebly_prefixed:
+            add("Square Online", sig)
+    elif is_weebly_sub and (has_weebly_edge or has_live_signal):
+        if _match_suffix(h, ".weebly.com") or _match_suffix(h, ".weeblysite.com"):
+            add("Weebly", f"subdomain: {h}")
+        for c in norm_cnames:
+            if _match_suffix(c, ".weebly.com") or _match_suffix(c, ".weeblysite.com"):
+                add("Weebly", f"cname: {c}")
+        for xh in weebly_x_hosts:
+            add("Weebly", f"header: x-host={xh}")
+        for sig in weebly_prefixed:
+            add("Weebly", sig)
+    elif has_weebly_edge:
+        # Custom domains on Square Online and Weebly emit the same *.intern.weebly.net
+        # x-host header; report the shared backend honestly rather than guessing between them.
+        for xh in weebly_x_hosts:
+            add("Square Online / Weebly", f"header: x-host={xh}")
+        for sig in weebly_prefixed:
+            add("Square Online / Weebly", sig)
+
+    if len(matches) == 1:
+        plat, ev = next(iter(matches.items()))
+        return plat, ev
+    # 0 matches -> unknown; >1 distinct platforms -> ambiguous, refuse to guess
+    return "unknown", []
+
+
+def probe_dns_cnames(host: str, timeout: int = 10) -> tuple[list[str], str | None]:
+    """Read-only DNS CNAME lookup via dig +short CNAME <host>."""
+    try:
+        proc = subprocess.run(
+            ["dig", "+short", "CNAME", host],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return [], f"DNS CNAME lookup error: {exc}"
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "dig failed").strip().splitlines()
+        return [], f"DNS CNAME lookup failed: {err[0] if err else 'unknown error'}"
+
+    cnames: list[str] = []
+    for raw_line in (proc.stdout or "").splitlines():
+        line = raw_line.strip().rstrip(".")
+        if not line or line.startswith(";") or any(ch.isspace() for ch in line):
+            continue
+        if "." in line:
+            cnames.append(line.lower())
+    return cnames, None
+
+
+def probe_http_headers(
+    host: str, port: int = 443, timeout: int = 10
+) -> tuple[int | None, dict[str, list[str]], str | None]:
+    """
+    Read-only HTTPS response header probe without following redirects or reading body.
+    Tries HEAD / first; falls back to GET / (headers only, socket closed immediately) on 405/501.
+    """
+    ctx = ssl.create_default_context()
+    last_err: str | None = None
+    for method in ("HEAD", "GET"):
+        conn: http.client.HTTPSConnection | None = None
+        try:
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+            conn.request(method, "/", headers={"User-Agent": "lock-check/0.2", "Host": host})
+            resp = conn.getresponse()
+            status = resp.status
+            hdrs = _normalize_headers(resp.getheaders())
+            if method == "HEAD" and status in {405, 501}:
+                continue
+            return status, hdrs, None
+        except Exception as exc:
+            last_err = f"HTTPS {method} header probe failed: {type(exc).__name__}: {exc}"
+            return None, {}, last_err
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return None, {}, last_err
+
+
+def probe_platform(host: str, port: int = 443, timeout: int = 10) -> PlatformResult:
+    """Detect website platform from read-only DNS CNAME and HTTPS response headers."""
+    domain_type = classify_domain_type(host)
+    cnames, dns_err = probe_dns_cnames(host, timeout=min(timeout, 10))
+    http_status, headers, http_err = probe_http_headers(host, port=port, timeout=min(timeout, 10))
+    platform, evidence = detect_platform_from_signals(host, cnames, headers)
+
+    errors = [e for e in (dns_err, http_err) if e]
+    return PlatformResult(
+        platform=platform,
+        domain_type=domain_type,
+        evidence=evidence,
+        cnames=cnames,
+        http_status=http_status,
+        probe_error="; ".join(errors) if errors else None,
+    )
+
+
+def build_owner_line(verdict: str, platform: str) -> str:
+    """Return the plain-English owner line for the Column 1 verdict and detected platform."""
+    if verdict == "affected":
+        plat = (platform or "").strip()
+        if plat and plat.lower() != "unknown":
+            return (
+                f"Your site runs on {plat}. If nothing changes, Chrome will show visitors a "
+                f"full-page warning starting March 15, 2027. The fix is {plat}'s, not yours: "
+                "ask them to move your certificate to a non-P-256 issuing CA."
+            )
+        return (
+            "Your site's platform could not be identified from headers or DNS. If nothing "
+            "changes, Chrome will show visitors a full-page warning starting March 15, 2027. "
+            "The fix is your host's, not yours: ask them to move your certificate to a "
+            "non-P-256 issuing CA."
+        )
+    if verdict == "not affected":
+        return OWNER_LINE_NOT_AFFECTED
+    return OWNER_LINE_UNRESOLVED
 
 
 def normalize_dn(dn: str) -> str:
@@ -790,6 +1187,10 @@ def check_site(
     col2 = probe_pq_kex(
         host, port, openssl_bin, timeout, baseline_protocol=base_proto
     )
+
+    # Platform detection: deterministic read-only DNS CNAME + HTTP response headers (0 AI calls)
+    plat = probe_platform(host, port=port, timeout=timeout)
+    owner_line = build_owner_line(col1.verdict, plat.platform)
     elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
 
     record: dict[str, Any] = {
@@ -799,6 +1200,8 @@ def check_site(
         "elapsed_ms": elapsed_ms,
         "openssl_binary": openssl_bin,
         "openssl_version": openssl_version,
+        "platform": dataclasses.asdict(plat),
+        "owner_line": owner_line,
         "column1_chrome_2027_03_15": {
             "verdict": col1.verdict,
             "reason": col1.reason,
@@ -824,6 +1227,13 @@ def check_site(
 def format_plain(record: dict[str, Any]) -> str:
     c1 = record["column1_chrome_2027_03_15"]
     c2 = record["column2_pq_tls13_x25519mlkem768"]
+    plat = record.get("platform") or {}
+    plat_name = plat.get("platform", "unknown")
+    domain_type = plat.get("domain_type", classify_domain_type(record["host"]))
+    plat_ev = plat.get("evidence") or []
+    plat_extra = f" [{'; '.join(plat_ev)}]" if plat_ev else ""
+    owner_line = record.get("owner_line") or build_owner_line(c1["verdict"], plat_name)
+
     dc = c1["deciding_cert"]
     if c1["verdict"] == "affected" and dc:
         cert_line = (
@@ -846,13 +1256,19 @@ def format_plain(record: dict[str, Any]) -> str:
     pq_extra = f" ({c2['negotiated_group']})" if c2["negotiated_group"] else f" ({c2['detail']})"
     lines = [
         f"{record['host']} [{record['checked_at_utc']}]",
+        f"  Platform: {plat_name} ({domain_type}){plat_extra}",
         f"  Chrome 2027-03-15 (P-256 CA): {c1['verdict']}",
         cert_line,
-        f"  PQ TLS 1.3 (X25519MLKEM768):  {c2['verdict']}{pq_extra}",
-        f"  Raw chain: {record['raw_chain_file']}",
+        f"  Owner: {owner_line}",
     ]
     if c1["verdict"] == "affected" and c1["fix_line"]:
-        lines.insert(3, f"  Fix: {c1['fix_line']}")
+        lines.append(f"  Fix: {c1['fix_line']}")
+    lines.extend(
+        [
+            f"  PQ TLS 1.3 (X25519MLKEM768):  {c2['verdict']}{pq_extra}",
+            f"  Raw chain: {record['raw_chain_file']}",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -883,14 +1299,22 @@ def build_run_summary(
     """Compute deterministic per-run telemetry across all checked sites."""
     c1_counts = {"affected": 0, "not affected": 0, "unresolved": 0}
     c2_counts = {"yes": 0, "no": 0, "unknown": 0}
+    platform_counts: dict[str, int] = {}
     unresolved_hosts: list[str] = []
     rows: list[dict[str, Any]] = []
 
     for r in results:
         v1 = r["column1_chrome_2027_03_15"]["verdict"]
         v2 = r["column2_pq_tls13_x25519mlkem768"]["verdict"]
+        plat = r.get("platform") or {}
+        plat_name = plat.get("platform", "unknown")
+        domain_type = plat.get("domain_type", classify_domain_type(r["host"]))
+        plat_evidence = plat.get("evidence") or []
+        owner_line = r.get("owner_line") or build_owner_line(v1, plat_name)
+
         c1_counts[v1] = c1_counts.get(v1, 0) + 1
         c2_counts[v2] = c2_counts.get(v2, 0) + 1
+        platform_counts[plat_name] = platform_counts.get(plat_name, 0) + 1
         if v1 == "unresolved":
             unresolved_hosts.append(r["host"])
         dc = r["column1_chrome_2027_03_15"].get("deciding_cert")
@@ -900,7 +1324,11 @@ def build_run_summary(
                 "port": r["port"],
                 "checked_at_utc": r["checked_at_utc"],
                 "elapsed_ms": r.get("elapsed_ms"),
+                "platform": plat_name,
+                "domain_type": domain_type,
+                "platform_evidence": plat_evidence,
                 "chrome_2027_03_15": v1,
+                "owner_line": owner_line,
                 "deciding_subject": dc["subject"] if dc else None,
                 "deciding_key": dc["key"] if dc else None,
                 "pq_tls13_x25519mlkem768": v2,
@@ -918,6 +1346,7 @@ def build_run_summary(
         "unresolved_hosts": unresolved_hosts,
         "column1_counts": c1_counts,
         "column2_counts": c2_counts,
+        "platform_counts": platform_counts,
         "llm_calls": 0,
         "summary_file": summary_file,
         "sites": rows,
@@ -927,6 +1356,8 @@ def build_run_summary(
 def format_run_summary(summary: dict[str, Any]) -> str:
     c1 = summary["column1_counts"]
     c2 = summary["column2_counts"]
+    pcounts = summary.get("platform_counts") or {}
+    plat_str = ", ".join(f"{k}={v}" for k, v in sorted(pcounts.items()))
     lines = [
         f"RUN SUMMARY [{summary['run_at_utc']}]",
         (
@@ -942,14 +1373,19 @@ def format_run_summary(summary: dict[str, Any]) -> str:
             f"  PQ TLS 1.3 (X25519MLKEM768): yes={c2['yes']}, "
             f"no={c2['no']}, unknown={c2['unknown']}"
         ),
-        f"  Summary receipt: {summary['summary_file']}",
     ]
+    if plat_str:
+        lines.append(f"  Platforms detected: {plat_str}")
+    lines.append(f"  Summary receipt: {summary['summary_file']}")
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="LOCK CHECK v0: Chrome March 15, 2027 P-256 CA check + TLS 1.3 ML-KEM probe."
+        description=(
+            "LOCK CHECK v0.2: Chrome March 15, 2027 P-256 CA check + TLS 1.3 ML-KEM probe "
+            "+ deterministic website platform detector."
+        )
     )
     parser.add_argument("hosts", nargs="*", help="One or more websites (hostname, host:port, or URL).")
     parser.add_argument(

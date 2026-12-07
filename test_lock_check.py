@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline unit tests for LOCK CHECK v0 verdict logic and wrong-reason traps."""
+"""Offline unit tests for LOCK CHECK v0.2 verdict logic, platform detection, and owner lines."""
 
 from __future__ import annotations
 
@@ -385,6 +385,202 @@ class LockCheckTests(unittest.TestCase):
             )
         self.assertEqual(res.verdict, "unknown")
         self.assertIsNone(res.negotiated_group)
+
+    def test_classify_domain_type_distinguishes_custom_vs_platform_subdomain(self) -> None:
+        self.assertEqual(lc.classify_domain_type("www.izzywheels.com"), "custom_domain")
+        self.assertEqual(lc.classify_domain_type("runmitts.com"), "custom_domain")
+        self.assertEqual(lc.classify_domain_type("wixsite.com"), "custom_domain")
+        self.assertEqual(lc.classify_domain_type("demo.wixsite.com"), "platform_subdomain")
+        self.assertEqual(lc.classify_domain_type("shop.myshopify.com"), "platform_subdomain")
+        self.assertEqual(lc.classify_domain_type("sweetsandmeatsbbq.godaddysites.com"), "platform_subdomain")
+        self.assertEqual(lc.classify_domain_type("en.blog.wordpress.com"), "platform_subdomain")
+        self.assertEqual(lc.classify_domain_type("demo.webflow.io"), "platform_subdomain")
+        self.assertEqual(lc.classify_domain_type("pessosices.square.site"), "platform_subdomain")
+        self.assertEqual(lc.classify_domain_type("sites.google.com"), "platform_subdomain")
+        self.assertEqual(lc.classify_domain_type("kikoplastic.weebly.com"), "platform_subdomain")
+
+    def test_detect_platform_all_ten_platforms_from_headers_and_cnames(self) -> None:
+        cases = [
+            (
+                "www.izzywheels.com",
+                ["cdn3.wixdns.net"],
+                {"server": ["cloudflare"], "x-wix-request-id": ["1796661233.1"]},
+                "Wix",
+            ),
+            (
+                "www.supernaturalkitchen.com",
+                ["ext-sq.squarespace.com"],
+                {"server": ["Squarespace"]},
+                "Squarespace",
+            ),
+            (
+                "www.eurosportscamps.com",
+                ["990be550.translate-cf.weglot.io"],
+                {"server": ["cloudflare"], "x-contextid": ["V4BkYTCj/DwCq9NHh"], "set-cookie": ["crumb=abc; Path=/"]},
+                "Squarespace",
+            ),
+            (
+                "www.houseplant.com",
+                ["shops.myshopify.com"],
+                {"server": ["cloudflare"], "powered-by": ["Shopify"], "set-cookie": ["_shopify_s=1"]},
+                "Shopify",
+            ),
+            (
+                "runmitts.com",
+                [],
+                {
+                    "server": ["DPS/2.0.0+sha-56a9698"],
+                    "set-cookie": ["dps_site_id=us-east-1; path=/; secure"],
+                    "content-security-policy": ["frame-ancestors 'self' godaddy.com *.godaddy.com"],
+                },
+                "GoDaddy Website Builder",
+            ),
+            (
+                "automattic.com",
+                [],
+                {"server": ["nginx"], "host-header": ["WordPress.com"], "server-timing": ["a8c-cdn, dc;desc=jfk"]},
+                "WordPress.com",
+            ),
+            (
+                "www.jasper.ai",
+                ["cdn.webflow.com"],
+                {"server": ["cloudflare"], "x-wf-region": ["us-east-1"]},
+                "Webflow",
+            ),
+            (
+                "pessosices.square.site",
+                [],
+                {"server": ["cloudflare"], "x-host": ["blu84.sf2p.intern.weebly.net"]},
+                "Square Online",
+            ),
+            (
+                "kikoplastic.weebly.com",
+                [],
+                {"server": ["cloudflare"], "x-host": ["blu21.sf2p.intern.weebly.net"]},
+                "Weebly",
+            ),
+            (
+                "www.pessosices.com",
+                [],
+                {"server": ["cloudflare"], "x-host": ["grn40.sf2p.intern.weebly.net"]},
+                "Square Online / Weebly",
+            ),
+            (
+                "www.jivrus.com",
+                ["ghs.googlehosted.com"],
+                {
+                    "server": ["ESF"],
+                    "reporting-endpoints": ['default="/web-reports?bl=editors.sites-viewer-frontend_20261202.00_p1"'],
+                },
+                "Google Sites",
+            ),
+            (
+                "sites.google.com",
+                [],
+                {"server": ["GSE"]},
+                "Google Sites",
+            ),
+            (
+                "www.innovativ-hoisting.com",
+                ["s.multiscreensite.com"],
+                {"server": ["nginx"], "d-cache": ["from-cache"], "d-geo": ["US"]},
+                "Duda",
+            ),
+        ]
+        for host, cnames, headers, expected in cases:
+            with self.subTest(host=host, expected=expected):
+                plat, ev = lc.detect_platform_from_signals(host, cnames, headers)
+                self.assertEqual(plat, expected)
+                self.assertTrue(ev, f"Expected non-empty evidence for {host}")
+
+    def test_detect_platform_unknown_never_guesses(self) -> None:
+        unknown_cases = [
+            # Generic CDN / server headers only
+            ("example.com", [], {"server": ["cloudflare"]}),
+            ("example.org", [], {"server": ["nginx"], "x-powered-by": ["PHP/8.3.37"]}),
+            # Empty signals even on a platform subdomain hostname -> must not guess without live evidence
+            ("ghost.weebly.com", [], {}),
+            ("ghost.wixsite.com", [], {}),
+            # Google Hosted CNAME without Google Sites viewer header -> could be App Engine/Workspace
+            ("app.example.com", ["ghs.googlehosted.com"], {"server": ["ESF"]}),
+            # Generic DPS header without GoDaddy cookie or CSP -> do not guess
+            ("other.example.com", [], {"server": ["DPS/1.0"]}),
+            # Ambiguous conflicting signals from two platforms -> refuse to guess
+            (
+                "migrating.example.com",
+                ["cdn3.wixdns.net"],
+                {"x-wix-request-id": ["123"], "powered-by": ["Shopify"]},
+            ),
+        ]
+        for host, cnames, headers in unknown_cases:
+            with self.subTest(host=host):
+                plat, ev = lc.detect_platform_from_signals(host, cnames, headers)
+                self.assertEqual(plat, "unknown")
+                self.assertEqual(ev, [])
+
+    def test_owner_line_all_verdicts_known_and_unknown_platform(self) -> None:
+        aff_wix = lc.build_owner_line("affected", "Wix")
+        self.assertEqual(
+            aff_wix,
+            "Your site runs on Wix. If nothing changes, Chrome will show visitors a full-page "
+            "warning starting March 15, 2027. The fix is Wix's, not yours: ask them to move "
+            "your certificate to a non-P-256 issuing CA.",
+        )
+
+        aff_unk = lc.build_owner_line("affected", "unknown")
+        self.assertIn("March 15, 2027", aff_unk)
+        self.assertIn("The fix is your host's, not yours: ask them to move your certificate to a non-P-256 issuing CA.", aff_unk)
+        self.assertNotIn("Your site runs on unknown", aff_unk)
+
+        self.assertEqual(lc.build_owner_line("not affected", "Shopify"), "Nothing to do.")
+        self.assertEqual(lc.build_owner_line("not affected", "unknown"), "Nothing to do.")
+
+        self.assertEqual(
+            lc.build_owner_line("unresolved", "Squarespace"),
+            "We couldn't read your full certificate chain. That is not a pass.",
+        )
+        self.assertEqual(
+            lc.build_owner_line("unresolved", "unknown"),
+            "We couldn't read your full certificate chain. That is not a pass.",
+        )
+
+    def test_format_plain_includes_platform_and_owner_line(self) -> None:
+        record = {
+            "host": "shop.example.com",
+            "port": 443,
+            "checked_at_utc": "2026-12-07T16:40:00Z",
+            "platform": {
+                "platform": "Shopify",
+                "domain_type": "custom_domain",
+                "evidence": ["cname: shops.myshopify.com", "header: powered-by=Shopify"],
+                "cnames": ["shops.myshopify.com"],
+                "http_status": 200,
+                "probe_error": None,
+            },
+            "owner_line": lc.build_owner_line("affected", "Shopify"),
+            "column1_chrome_2027_03_15": {
+                "verdict": "affected",
+                "reason": "Served CA certificate uses ECDSA P-256 (prime256v1)",
+                "deciding_cert": {
+                    "source": "served",
+                    "subject": "CN=WE1",
+                    "is_ca": True,
+                    "key": "ECDSA P-256 (prime256v1)",
+                },
+                "fix_line": lc.GOOGLE_FIX_LINE,
+            },
+            "column2_pq_tls13_x25519mlkem768": {
+                "verdict": "yes",
+                "negotiated_group": "X25519MLKEM768",
+                "detail": "Negotiated X25519MLKEM768 in TLSv1.3",
+            },
+            "raw_chain_file": "/tmp/shop_chain.pem",
+            "served_chain": [],
+        }
+        out = lc.format_plain(record)
+        self.assertIn("Platform: Shopify (custom_domain)", out)
+        self.assertIn("Owner: Your site runs on Shopify.", out)
+        self.assertIn("Fix: Website operators can check", out)
 
 
 if __name__ == "__main__":
