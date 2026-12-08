@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-LOCK CHECK v0.2 — Chrome March 15, 2027 ECDSA P-256 CA checker + TLS 1.3 ML-KEM probe
+LOCK CHECK v0.2.1 — Chrome March 15, 2027 ECDSA P-256 CA checker + TLS 1.3 ML-KEM probe
 + deterministic website platform detector (HTTP headers + DNS CNAME, 0 AI calls).
 
 Rule announcement: https://blog.google/security/keeping-https-connections-safe-in-chrome/
@@ -21,11 +21,15 @@ Rules:
   2. Column 2 (Post-quantum key exchange, strictly separate from Column 1):
      - Independent TLS 1.3 handshake offering X25519MLKEM768 (with classical fallback).
      - Reports "yes" / "no" / "unknown". Never blended into Column 1.
-  3. Platform column & Owner line (deterministic, read-only, 0 AI calls):
+  3. Platform column, Owner line & Support message (deterministic, read-only, 0 AI calls):
      - Detects website platform strictly from HTTP response headers and DNS CNAME.
+     - Shows platform evidence and certificate evidence on separate lines.
      - Marks custom_domain vs platform_subdomain.
      - No unambiguous evidence = "unknown". Never guesses.
-     - Plain-English owner line for affected, not affected, and unresolved.
+     - Names the platform as responsible ONLY when certificate evidence itself points there;
+       otherwise points the owner to their host or website administrator.
+     - Prints a copyable support message on "affected" verdicts naming domain, UTC time,
+       deciding certificate, and the non-P-256 CA question.
 """
 
 from __future__ import annotations
@@ -143,8 +147,26 @@ PLATFORM_EXACT_HOSTS: dict[str, str] = {
     "sites.google.com": "Google Sites",
 }
 
-OWNER_LINE_NOT_AFFECTED = "Nothing to do."
+OWNER_LINE_AFFECTED_PREFIX = (
+    "The chain we observed would be affected under the announced policy if unchanged."
+)
+OWNER_LINE_NOT_AFFECTED = "This check found no affected CA certificate in the observed chain."
 OWNER_LINE_UNRESOLVED = "We couldn't read your full certificate chain. That is not a pass."
+SUPPORT_QUESTION = "Will my certificate be issued from a non-P-256 CA before March 15, 2027?"
+
+PLATFORM_CERT_IDENTIFIERS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    # platform -> (exact/suffix CN domains, exact O= organization prefixes)
+    "Wix": (("wix.com", "wixsite.com"), ("wix.com", "wix")),
+    "Squarespace": (("squarespace.com",), ("squarespace",)),
+    "Shopify": (("myshopify.com", "shopify.com"), ("shopify",)),
+    "GoDaddy Website Builder": (("godaddysites.com", "godaddy.com"), ("godaddy", "go daddy")),
+    "WordPress.com": (("wordpress.com", "wpcomstaging.com"), ("automattic",)),
+    "Webflow": (("webflow.io", "webflow.com"), ("webflow",)),
+    "Square Online": (("square.site", "squareup.com"), ("squareup",)),
+    "Google Sites": (("google.com", "sites.google.com"), ("google llc",)),
+    "Duda": (("multiscreensite.com", "dudaone.com", "dudamobile.com"), ("duda",)),
+    "Weebly": (("weebly.com", "weeblysite.com"), ("weebly",)),
+}
 
 
 def _match_suffix(host: str, suffix: str) -> bool:
@@ -444,7 +466,7 @@ def probe_http_headers(
         conn: http.client.HTTPSConnection | None = None
         try:
             conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
-            conn.request(method, "/", headers={"User-Agent": "lock-check/0.2", "Host": host})
+            conn.request(method, "/", headers={"User-Agent": "lock-check/0.2.1", "Host": host})
             resp = conn.getresponse()
             status = resp.status
             hdrs = _normalize_headers(resp.getheaders())
@@ -481,25 +503,91 @@ def probe_platform(host: str, port: int = 443, timeout: int = 10) -> PlatformRes
     )
 
 
-def build_owner_line(verdict: str, platform: str) -> str:
-    """Return the plain-English owner line for the Column 1 verdict and detected platform."""
+def cert_evidence_points_to_platform(
+    platform: str,
+    served_certs: list[CertInfo] | list[dict[str, Any]],
+    deciding_cert: dict[str, Any] | None = None,
+) -> bool:
+    """
+    Return True ONLY when the inspected certificate chain itself (leaf/CA subjects)
+    contains a direct domain or organization identifier matching the detected platform.
+    Custom domains served behind a third-party CA (e.g. GTS WE1 on CN=shop.example.com)
+    return False because the site builder is not necessarily who manages the certificate.
+    """
+    spec = PLATFORM_CERT_IDENTIFIERS.get((platform or "").strip())
+    if not spec:
+        return False
+    domains, orgs = spec
+
+    subjects: list[str] = []
+    for cert in served_certs or []:
+        subj = cert.subject if isinstance(cert, CertInfo) else str(cert.get("subject") or "")
+        if subj:
+            subjects.append(subj.lower())
+    if deciding_cert and deciding_cert.get("subject"):
+        subjects.append(str(deciding_cert["subject"]).lower())
+
+    for subj in subjects:
+        # Parse CN= and O= attributes cleanly on comma boundaries
+        for cn_match in re.finditer(r"(?:^|,\s*)cn\s*=\s*([^,]+)", subj):
+            cn = cn_match.group(1).strip().rstrip(".")
+            if cn.startswith("*."):
+                cn = cn[2:]
+            for dom in domains:
+                if cn == dom or cn.endswith("." + dom):
+                    return True
+        for o_match in re.finditer(r"(?:^|,\s*)o\s*=\s*([^,]+)", subj):
+            org_val = o_match.group(1).strip()
+            for org in orgs:
+                if org_val == org or org_val.startswith(org + " ") or org_val.startswith(org + "."):
+                    return True
+    return False
+
+
+def build_owner_line(
+    verdict: str,
+    platform: str,
+    *,
+    cert_points_to_platform: bool = False,
+) -> str:
+    """
+    Return the plain-English owner line for the Column 1 verdict.
+    Responsibility names the detected platform ONLY when certificate evidence points there;
+    otherwise directs the owner to their host or website administrator.
+    """
     if verdict == "affected":
         plat = (platform or "").strip()
-        if plat and plat.lower() != "unknown":
+        if cert_points_to_platform and plat and plat.lower() != "unknown" and "/" not in plat:
             return (
-                f"Your site runs on {plat}. If nothing changes, Chrome will show visitors a "
-                f"full-page warning starting March 15, 2027. The fix is {plat}'s, not yours: "
-                "ask them to move your certificate to a non-P-256 issuing CA."
+                f"{OWNER_LINE_AFFECTED_PREFIX} Certificate evidence points to {plat}; "
+                f"ask {plat} to move your certificate to a non-P-256 issuing CA before March 15, 2027."
             )
         return (
-            "Your site's platform could not be identified from headers or DNS. If nothing "
-            "changes, Chrome will show visitors a full-page warning starting March 15, 2027. "
-            "The fix is your host's, not yours: ask them to move your certificate to a "
-            "non-P-256 issuing CA."
+            f"{OWNER_LINE_AFFECTED_PREFIX} Ask your host or website administrator to move "
+            "your certificate to a non-P-256 issuing CA before March 15, 2027."
         )
     if verdict == "not affected":
         return OWNER_LINE_NOT_AFFECTED
     return OWNER_LINE_UNRESOLVED
+
+
+def build_support_message(
+    host: str,
+    checked_at_utc: str,
+    verdict: str,
+    deciding_cert: dict[str, Any] | None,
+) -> str | None:
+    """Return a short copyable provider support message on 'affected' verdicts only."""
+    if verdict != "affected" or not deciding_cert:
+        return None
+    cert_subj = deciding_cert.get("subject") or "unknown CA certificate"
+    cert_key = deciding_cert.get("key") or "ECDSA P-256"
+    return (
+        f"Hello, I checked the TLS certificate chain for {host} at {checked_at_utc} "
+        f"and observed the CA certificate {cert_subj} ({cert_key}), which is affected by "
+        "Chrome's March 15, 2027 ECDSA P-256 CA distrust policy if unchanged. "
+        f"{SUPPORT_QUESTION}"
+    )
 
 
 def normalize_dn(dn: str) -> str:
@@ -1190,7 +1278,15 @@ def check_site(
 
     # Platform detection: deterministic read-only DNS CNAME + HTTP response headers (0 AI calls)
     plat = probe_platform(host, port=port, timeout=timeout)
-    owner_line = build_owner_line(col1.verdict, plat.platform)
+    cert_points_to_plat = cert_evidence_points_to_platform(
+        plat.platform, served_certs, col1.deciding_cert
+    )
+    owner_line = build_owner_line(
+        col1.verdict, plat.platform, cert_points_to_platform=cert_points_to_plat
+    )
+    support_message = build_support_message(
+        host, ts_iso, col1.verdict, col1.deciding_cert
+    )
     elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
 
     record: dict[str, Any] = {
@@ -1201,7 +1297,9 @@ def check_site(
         "openssl_binary": openssl_bin,
         "openssl_version": openssl_version,
         "platform": dataclasses.asdict(plat),
+        "cert_points_to_platform": cert_points_to_plat,
         "owner_line": owner_line,
+        "support_message": support_message,
         "column1_chrome_2027_03_15": {
             "verdict": col1.verdict,
             "reason": col1.reason,
@@ -1231,13 +1329,25 @@ def format_plain(record: dict[str, Any]) -> str:
     plat_name = plat.get("platform", "unknown")
     domain_type = plat.get("domain_type", classify_domain_type(record["host"]))
     plat_ev = plat.get("evidence") or []
-    plat_extra = f" [{'; '.join(plat_ev)}]" if plat_ev else ""
-    owner_line = record.get("owner_line") or build_owner_line(c1["verdict"], plat_name)
-
+    plat_ev_str = "; ".join(plat_ev) if plat_ev else "none"
     dc = c1["deciding_cert"]
+    cert_points = record.get("cert_points_to_platform")
+    if cert_points is None:
+        cert_points = cert_evidence_points_to_platform(
+            plat_name, record.get("served_chain") or [], dc
+        )
+    owner_line = record.get("owner_line") or build_owner_line(
+        c1["verdict"], plat_name, cert_points_to_platform=bool(cert_points)
+    )
+    support_msg = record.get("support_message")
+    if support_msg is None and c1["verdict"] == "affected":
+        support_msg = build_support_message(
+            record["host"], record["checked_at_utc"], c1["verdict"], dc
+        )
+
     if c1["verdict"] == "affected" and dc:
         cert_line = (
-            f"  Deciding cert: {dc['subject']} | {dc['key']} "
+            f"  Certificate evidence: {dc['subject']} | {dc['key']} "
             f"(CA:{'TRUE' if dc['is_ca'] else 'FALSE'}, {dc['source']})"
         )
     elif c1["verdict"] == "not affected" and dc:
@@ -1249,18 +1359,21 @@ def format_plain(record: dict[str, Any]) -> str:
             if leaf and leaf.get("is_ca") is False and leaf.get("is_p256")
             else ""
         )
-        cert_line = f"  Checked CAs (0 P-256): {ca_list}{leaf_note}"
+        cert_line = f"  Certificate evidence: 0 P-256 CAs checked: {ca_list}{leaf_note}"
     else:
-        cert_line = f"  Reason: {c1['reason']}"
+        cert_line = f"  Certificate evidence: incomplete ({c1['reason']})"
 
     pq_extra = f" ({c2['negotiated_group']})" if c2["negotiated_group"] else f" ({c2['detail']})"
     lines = [
         f"{record['host']} [{record['checked_at_utc']}]",
-        f"  Platform: {plat_name} ({domain_type}){plat_extra}",
+        f"  Platform: {plat_name} ({domain_type})",
+        f"  Platform evidence: {plat_ev_str}",
         f"  Chrome 2027-03-15 (P-256 CA): {c1['verdict']}",
         cert_line,
         f"  Owner: {owner_line}",
     ]
+    if c1["verdict"] == "affected" and support_msg:
+        lines.append(f"  Support message: {support_msg}")
     if c1["verdict"] == "affected" and c1["fix_line"]:
         lines.append(f"  Fix: {c1['fix_line']}")
     lines.extend(
@@ -1310,14 +1423,24 @@ def build_run_summary(
         plat_name = plat.get("platform", "unknown")
         domain_type = plat.get("domain_type", classify_domain_type(r["host"]))
         plat_evidence = plat.get("evidence") or []
-        owner_line = r.get("owner_line") or build_owner_line(v1, plat_name)
+        dc = r["column1_chrome_2027_03_15"].get("deciding_cert")
+        cert_points = r.get("cert_points_to_platform")
+        if cert_points is None:
+            cert_points = cert_evidence_points_to_platform(
+                plat_name, r.get("served_chain") or [], dc
+            )
+        owner_line = r.get("owner_line") or build_owner_line(
+            v1, plat_name, cert_points_to_platform=bool(cert_points)
+        )
+        support_msg = r.get("support_message")
+        if support_msg is None and v1 == "affected":
+            support_msg = build_support_message(r["host"], r["checked_at_utc"], v1, dc)
 
         c1_counts[v1] = c1_counts.get(v1, 0) + 1
         c2_counts[v2] = c2_counts.get(v2, 0) + 1
         platform_counts[plat_name] = platform_counts.get(plat_name, 0) + 1
         if v1 == "unresolved":
             unresolved_hosts.append(r["host"])
-        dc = r["column1_chrome_2027_03_15"].get("deciding_cert")
         rows.append(
             {
                 "host": r["host"],
@@ -1327,8 +1450,10 @@ def build_run_summary(
                 "platform": plat_name,
                 "domain_type": domain_type,
                 "platform_evidence": plat_evidence,
+                "cert_points_to_platform": bool(cert_points),
                 "chrome_2027_03_15": v1,
                 "owner_line": owner_line,
+                "support_message": support_msg,
                 "deciding_subject": dc["subject"] if dc else None,
                 "deciding_key": dc["key"] if dc else None,
                 "pq_tls13_x25519mlkem768": v2,
@@ -1383,7 +1508,7 @@ def format_run_summary(summary: dict[str, Any]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "LOCK CHECK v0.2: Chrome March 15, 2027 P-256 CA check + TLS 1.3 ML-KEM probe "
+            "LOCK CHECK v0.2.1: Chrome March 15, 2027 P-256 CA check + TLS 1.3 ML-KEM probe "
             "+ deterministic website platform detector."
         )
     )

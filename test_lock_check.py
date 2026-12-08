@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline unit tests for LOCK CHECK v0.2 verdict logic, platform detection, and owner lines."""
+"""Offline unit tests for LOCK CHECK v0.2.1 verdict logic, platform detection, owner lines, and support message."""
 
 from __future__ import annotations
 
@@ -518,23 +518,119 @@ class LockCheckTests(unittest.TestCase):
                 self.assertEqual(plat, "unknown")
                 self.assertEqual(ev, [])
 
-    def test_owner_line_all_verdicts_known_and_unknown_platform(self) -> None:
-        aff_wix = lc.build_owner_line("affected", "Wix")
-        self.assertEqual(
-            aff_wix,
-            "Your site runs on Wix. If nothing changes, Chrome will show visitors a full-page "
-            "warning starting March 15, 2027. The fix is Wix's, not yours: ask them to move "
-            "your certificate to a non-P-256 issuing CA.",
+    def test_cert_evidence_points_to_platform_is_strict(self) -> None:
+        # Custom domain on Webflow behind GTS WE1: certificate does NOT name Webflow
+        webflow_custom_chain = [
+            make_cert(index=0, subject="CN=www.jasper.ai", issuer="CN=WE1", is_ca=False),
+            make_cert(
+                index=1,
+                subject="C=US, O=Google Trust Services, CN=WE1",
+                issuer="CN=GTS Root R4",
+                is_ca=True,
+            ),
+        ]
+        self.assertFalse(
+            lc.cert_evidence_points_to_platform(
+                "Webflow",
+                webflow_custom_chain,
+                {"subject": "C=US, O=Google Trust Services, CN=WE1"},
+            )
+        )
+        # Shared custom-domain label never claims single-platform certificate ownership
+        self.assertFalse(
+            lc.cert_evidence_points_to_platform(
+                "Square Online / Weebly",
+                webflow_custom_chain,
+                {"subject": "C=US, O=Google Trust Services, CN=WE1"},
+            )
+        )
+        # Google Sites custom domain with GTS cert only (e.g. behind proxy): GTS alone does not prove Google Sites manages it
+        gsites_custom = [
+            make_cert(index=0, subject="CN=myshop.example.com", issuer="CN=WE1", is_ca=False),
+            make_cert(index=1, subject="C=US, O=Google Trust Services, CN=WE1", issuer="CN=GTS Root R4", is_ca=True),
+        ]
+        self.assertFalse(
+            lc.cert_evidence_points_to_platform(
+                "Google Sites",
+                gsites_custom,
+                {"subject": "C=US, O=Google Trust Services, CN=WE1"},
+            )
+        )
+        # sites.google.com leaf CN=*.google.com DOES point directly to Google Sites
+        gsites_host = [
+            make_cert(index=0, subject="CN=*.google.com", issuer="CN=WE2", is_ca=False),
+            make_cert(index=1, subject="C=US, O=Google Trust Services, CN=WE2", issuer="CN=GTS Root R4", is_ca=True),
+        ]
+        self.assertTrue(
+            lc.cert_evidence_points_to_platform(
+                "Google Sites",
+                gsites_host,
+                {"subject": "C=US, O=Google Trust Services, CN=WE2"},
+            )
+        )
+        # GoDaddy CA in chain points directly to GoDaddy Website Builder
+        godaddy_chain = [
+            make_cert(index=0, subject="CN=runmitts.com", issuer="CN=GoDaddy CA", is_ca=False),
+            make_cert(
+                index=1,
+                subject="C=US, O=GoDaddy.com, CN=GoDaddy TLS Intermediate CA DV - R1v1",
+                issuer="CN=GoDaddy Root",
+                is_ca=True,
+            ),
+        ]
+        self.assertTrue(
+            lc.cert_evidence_points_to_platform(
+                "GoDaddy Website Builder",
+                godaddy_chain,
+                {"subject": "C=US, O=GoDaddy.com, CN=GoDaddy TLS Intermediate CA DV - R1v1"},
+            )
+        )
+        # Unknown platform never returns True even if cert names Google
+        self.assertFalse(
+            lc.cert_evidence_points_to_platform(
+                "unknown",
+                gsites_host,
+                {"subject": "C=US, O=Google Trust Services, CN=WE2"},
+            )
         )
 
-        aff_unk = lc.build_owner_line("affected", "unknown")
-        self.assertIn("March 15, 2027", aff_unk)
-        self.assertIn("The fix is your host's, not yours: ask them to move your certificate to a non-P-256 issuing CA.", aff_unk)
-        self.assertNotIn("Your site runs on unknown", aff_unk)
+    def test_owner_line_all_verdicts_and_careful_responsibility(self) -> None:
+        # Affected without cert-level platform proof: must NOT assign fix to Webflow
+        aff_default = lc.build_owner_line("affected", "Webflow", cert_points_to_platform=False)
+        self.assertEqual(
+            aff_default,
+            "The chain we observed would be affected under the announced policy if unchanged. "
+            "Ask your host or website administrator to move your certificate to a non-P-256 "
+            "issuing CA before March 15, 2027.",
+        )
+        self.assertNotIn("Webflow", aff_default)
 
-        self.assertEqual(lc.build_owner_line("not affected", "Shopify"), "Nothing to do.")
-        self.assertEqual(lc.build_owner_line("not affected", "unknown"), "Nothing to do.")
+        # Affected with unknown platform: same careful host/admin guidance
+        aff_unk = lc.build_owner_line("affected", "unknown", cert_points_to_platform=False)
+        self.assertEqual(aff_unk, aff_default)
 
+        # Affected WITH certificate evidence pointing to the platform: names that platform
+        aff_cert_match = lc.build_owner_line(
+            "affected", "Google Sites", cert_points_to_platform=True
+        )
+        self.assertEqual(
+            aff_cert_match,
+            "The chain we observed would be affected under the announced policy if unchanged. "
+            "Certificate evidence points to Google Sites; ask Google Sites to move your "
+            "certificate to a non-P-256 issuing CA before March 15, 2027.",
+        )
+
+        # Not affected: exact Kairos 2432 wording (never "Nothing to do.")
+        self.assertEqual(
+            lc.build_owner_line("not affected", "Shopify"),
+            "This check found no affected CA certificate in the observed chain.",
+        )
+        self.assertEqual(
+            lc.build_owner_line("not affected", "unknown"),
+            "This check found no affected CA certificate in the observed chain.",
+        )
+
+        # Unresolved: unchanged explicit warning
         self.assertEqual(
             lc.build_owner_line("unresolved", "Squarespace"),
             "We couldn't read your full certificate chain. That is not a pass.",
@@ -544,29 +640,60 @@ class LockCheckTests(unittest.TestCase):
             "We couldn't read your full certificate chain. That is not a pass.",
         )
 
-    def test_format_plain_includes_platform_and_owner_line(self) -> None:
+    def test_support_message_for_all_verdicts(self) -> None:
+        dc = {
+            "source": "served",
+            "subject": "C=US, O=Google Trust Services, CN=WE1",
+            "is_ca": True,
+            "key": "ECDSA P-256 (prime256v1)",
+        }
+        msg = lc.build_support_message("shop.example.com", "2026-12-07T16:45:47Z", "affected", dc)
+        self.assertIsNotNone(msg)
+        assert msg is not None
+        self.assertIn("shop.example.com", msg)
+        self.assertIn("2026-12-07T16:45:47Z", msg)
+        self.assertIn("C=US, O=Google Trust Services, CN=WE1", msg)
+        self.assertIn("ECDSA P-256 (prime256v1)", msg)
+        self.assertIn("Will my certificate be issued from a non-P-256 CA before March 15, 2027?", msg)
+
+        # Not affected and unresolved emit no support message
+        self.assertIsNone(
+            lc.build_support_message("shop.example.com", "2026-12-07T16:45:47Z", "not affected", dc)
+        )
+        self.assertIsNone(
+            lc.build_support_message("shop.example.com", "2026-12-07T16:45:47Z", "unresolved", None)
+        )
+
+    def test_format_plain_separates_platform_and_certificate_evidence_and_includes_support_message(
+        self,
+    ) -> None:
+        dc = {
+            "source": "served",
+            "subject": "C=US, O=Google Trust Services, CN=WE1",
+            "is_ca": True,
+            "key": "ECDSA P-256 (prime256v1)",
+        }
         record = {
             "host": "shop.example.com",
             "port": 443,
             "checked_at_utc": "2026-12-07T16:40:00Z",
             "platform": {
-                "platform": "Shopify",
+                "platform": "Webflow",
                 "domain_type": "custom_domain",
-                "evidence": ["cname: shops.myshopify.com", "header: powered-by=Shopify"],
-                "cnames": ["shops.myshopify.com"],
+                "evidence": ["cname: cdn.webflow.com", "header: x-wf-region=us-east-1"],
+                "cnames": ["cdn.webflow.com"],
                 "http_status": 200,
                 "probe_error": None,
             },
-            "owner_line": lc.build_owner_line("affected", "Shopify"),
+            "cert_points_to_platform": False,
+            "owner_line": lc.build_owner_line("affected", "Webflow", cert_points_to_platform=False),
+            "support_message": lc.build_support_message(
+                "shop.example.com", "2026-12-07T16:40:00Z", "affected", dc
+            ),
             "column1_chrome_2027_03_15": {
                 "verdict": "affected",
                 "reason": "Served CA certificate uses ECDSA P-256 (prime256v1)",
-                "deciding_cert": {
-                    "source": "served",
-                    "subject": "CN=WE1",
-                    "is_ca": True,
-                    "key": "ECDSA P-256 (prime256v1)",
-                },
+                "deciding_cert": dc,
                 "fix_line": lc.GOOGLE_FIX_LINE,
             },
             "column2_pq_tls13_x25519mlkem768": {
@@ -578,9 +705,41 @@ class LockCheckTests(unittest.TestCase):
             "served_chain": [],
         }
         out = lc.format_plain(record)
-        self.assertIn("Platform: Shopify (custom_domain)", out)
-        self.assertIn("Owner: Your site runs on Shopify.", out)
-        self.assertIn("Fix: Website operators can check", out)
+        lines = out.splitlines()
+        self.assertTrue(any(ln.startswith("  Platform evidence: cname: cdn.webflow.com") for ln in lines))
+        self.assertTrue(
+            any(ln.startswith("  Certificate evidence: C=US, O=Google Trust Services, CN=WE1") for ln in lines)
+        )
+        self.assertIn(
+            "  Owner: The chain we observed would be affected under the announced policy if unchanged. "
+            "Ask your host or website administrator",
+            out,
+        )
+        self.assertIn(
+            "  Support message: Hello, I checked the TLS certificate chain for shop.example.com at 2026-12-07T16:40:00Z",
+            out,
+        )
+        self.assertIn("Will my certificate be issued from a non-P-256 CA before March 15, 2027?", out)
+        self.assertIn("  Fix: Website operators can check", out)
+
+        # Not-affected output omits Support message and uses careful snapshot wording
+        not_aff_record = dict(record)
+        not_aff_record["owner_line"] = lc.build_owner_line("not affected", "Webflow")
+        not_aff_record["support_message"] = None
+        not_aff_record["column1_chrome_2027_03_15"] = {
+            "verdict": "not affected",
+            "reason": "No CA certificate uses ECDSA P-256",
+            "deciding_cert": {
+                "source": "served",
+                "subject": "C=US, O=Let's Encrypt, CN=YE2",
+                "is_ca": True,
+                "key": "ECDSA P-384 (secp384r1)",
+            },
+            "fix_line": None,
+        }
+        not_aff_out = lc.format_plain(not_aff_record)
+        self.assertIn("  Owner: This check found no affected CA certificate in the observed chain.", not_aff_out)
+        self.assertNotIn("Support message:", not_aff_out)
 
 
 if __name__ == "__main__":
