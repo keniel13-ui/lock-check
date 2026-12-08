@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-LOCK CHECK v0.2.1 — Chrome March 15, 2027 ECDSA P-256 CA checker + TLS 1.3 ML-KEM probe
+LOCK CHECK v0.2.2 — Chrome March 15, 2027 ECDSA P-256 CA checker + TLS 1.3 ML-KEM probe
 + deterministic website platform detector (HTTP headers + DNS CNAME, 0 AI calls).
 
 Rule announcement: https://blog.google/security/keeping-https-connections-safe-in-chrome/
@@ -38,6 +38,7 @@ import argparse
 import dataclasses
 import datetime as dt
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -454,19 +455,19 @@ def probe_dns_cnames(host: str, timeout: int = 10) -> tuple[list[str], str | Non
 
 
 def probe_http_headers(
-    host: str, port: int = 443, timeout: int = 10
+    host: str, port: int = 443, timeout: int = 10, *, ca_file: Path | None = None
 ) -> tuple[int | None, dict[str, list[str]], str | None]:
     """
     Read-only HTTPS response header probe without following redirects or reading body.
     Tries HEAD / first; falls back to GET / (headers only, socket closed immediately) on 405/501.
     """
-    ctx = ssl.create_default_context()
+    ctx = ssl.create_default_context(cafile=str(ca_file) if ca_file is not None else None)
     last_err: str | None = None
     for method in ("HEAD", "GET"):
         conn: http.client.HTTPSConnection | None = None
         try:
             conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
-            conn.request(method, "/", headers={"User-Agent": "lock-check/0.2.1", "Host": host})
+            conn.request(method, "/", headers={"User-Agent": "lock-check/0.2.2", "Host": host})
             resp = conn.getresponse()
             status = resp.status
             hdrs = _normalize_headers(resp.getheaders())
@@ -485,11 +486,15 @@ def probe_http_headers(
     return None, {}, last_err
 
 
-def probe_platform(host: str, port: int = 443, timeout: int = 10) -> PlatformResult:
+def probe_platform(
+    host: str, port: int = 443, timeout: int = 10, *, ca_file: Path | None = None
+) -> PlatformResult:
     """Detect website platform from read-only DNS CNAME and HTTPS response headers."""
     domain_type = classify_domain_type(host)
     cnames, dns_err = probe_dns_cnames(host, timeout=min(timeout, 10))
-    http_status, headers, http_err = probe_http_headers(host, port=port, timeout=min(timeout, 10))
+    http_status, headers, http_err = probe_http_headers(
+        host, port=port, timeout=min(timeout, 10), ca_file=ca_file
+    )
     platform, evidence = detect_platform_from_signals(host, cnames, headers)
 
     errors = [e for e in (dns_err, http_err) if e]
@@ -629,6 +634,34 @@ def normalize_target(raw: str, default_port: int = 443) -> tuple[str, int]:
     return host, port
 
 
+def resolve_ca_file(openssl_bin: str) -> Path | None:
+    """
+    Resolve the single trust-store CA bundle used consistently for TLS verification,
+    trust-anchor inspection, and HTTPS header probes.
+    Honors SSL_CERT_FILE when set; otherwise falls back to OPENSSLDIR/cert.pem.
+    """
+    env_ca = os.environ.get("SSL_CERT_FILE", "").strip()
+    if env_ca:
+        env_path = Path(env_ca)
+        if not env_path.is_file():
+            raise RuntimeError(f"SSL_CERT_FILE does not point to an existing file: {env_ca}")
+        return env_path
+
+    dir_out = subprocess.run(
+        [openssl_bin, "version", "-d"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    m = re.search(r'OPENSSLDIR:\s*"([^"]+)"', dir_out.stdout or "")
+    if m:
+        candidate = Path(m.group(1)) / "cert.pem"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def verify_openssl_binary(openssl_bin: str) -> tuple[str, Path | None]:
     """Ensure openssl_bin is OpenSSL 3.x with X25519MLKEM768 support (never LibreSSL)."""
     if not Path(openssl_bin).is_file():
@@ -659,20 +692,7 @@ def verify_openssl_binary(openssl_bin: str) -> tuple[str, Path | None]:
             f"OpenSSL binary {openssl_bin} ({version_str}) does not list {PQ_TARGET_GROUP}"
         )
 
-    dir_out = subprocess.run(
-        [openssl_bin, "version", "-d"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    ca_file: Path | None = None
-    m = re.search(r'OPENSSLDIR:\s*"([^"]+)"', dir_out.stdout or "")
-    if m:
-        candidate = Path(m.group(1)) / "cert.pem"
-        if candidate.is_file():
-            ca_file = candidate
-
+    ca_file = resolve_ca_file(openssl_bin)
     return version_str, ca_file
 
 
@@ -1073,21 +1093,33 @@ def evaluate_chrome_p256_ca(
 
 
 def probe_chain(
-    host: str, port: int, openssl_bin: str, timeout: int
+    host: str,
+    port: int,
+    openssl_bin: str,
+    timeout: int,
+    *,
+    ca_file: Path | None = None,
 ) -> tuple[bool, list[str], bool, str, str | None, str, str | None]:
     """
-    Column 1 probe: fetch served certificate chain via standard TLS handshake.
+    Column 1 probe: fetch served certificate chain via standard TLS handshake,
+    strictly verifying hostname/IP identity and using the same single CA bundle.
     Returns: (connect_ok, pems, verify_ok, verify_msg, protocol, raw_stdout, error_msg)
     """
+    active_ca = ca_file if ca_file is not None else resolve_ca_file(openssl_bin)
     cmd = [
         openssl_bin,
         "s_client",
         "-connect",
         f"{host}:{port}",
-        "-servername",
-        host,
-        "-showcerts",
     ]
+    try:
+        ipaddress.ip_address(host)
+        cmd.extend(["-verify_ip", host])
+    except ValueError:
+        cmd.extend(["-servername", host, "-verify_hostname", host])
+    if active_ca is not None:
+        cmd.extend(["-CAfile", str(active_ca), "-no-CApath", "-no-CAstore"])
+    cmd.append("-showcerts")
     try:
         proc = subprocess.run(
             cmd,
@@ -1239,6 +1271,7 @@ def check_site(
     out_dir: Path,
     default_port: int = 443,
     timeout: int = 15,
+    ca_file: Path | None = None,
 ) -> dict[str, Any]:
     host, port = normalize_target(raw_target, default_port=default_port)
     t0 = time.monotonic()
@@ -1251,9 +1284,11 @@ def check_site(
     chain_path = out_dir / f"{safe_host}_{ts_file}_chain.pem"
     receipt_path = out_dir / f"{safe_host}_{ts_file}.json"
 
-    # Column 1: chain fetch + CA P-256 inspection
+    active_ca = ca_file if ca_file is not None else resolve_ca_file(openssl_bin)
+
+    # Column 1: chain fetch + CA P-256 inspection (strict hostname/IP + consistent CA store)
     connect_ok, pems, verify_ok, verify_msg, base_proto, _, connect_err = probe_chain(
-        host, port, openssl_bin, timeout
+        host, port, openssl_bin, timeout, ca_file=active_ca
     )
     chain_path.write_text(("\n".join(pems) + "\n") if pems else "", encoding="utf-8")
 
@@ -1277,7 +1312,7 @@ def check_site(
     )
 
     # Platform detection: deterministic read-only DNS CNAME + HTTP response headers (0 AI calls)
-    plat = probe_platform(host, port=port, timeout=timeout)
+    plat = probe_platform(host, port=port, timeout=timeout, ca_file=active_ca)
     cert_points_to_plat = cert_evidence_points_to_platform(
         plat.platform, served_certs, col1.deciding_cert
     )
@@ -1508,7 +1543,7 @@ def format_run_summary(summary: dict[str, Any]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "LOCK CHECK v0.2.1: Chrome March 15, 2027 P-256 CA check + TLS 1.3 ML-KEM probe "
+            "LOCK CHECK v0.2.2: Chrome March 15, 2027 P-256 CA check + TLS 1.3 ML-KEM probe "
             "+ deterministic website platform detector."
         )
     )
@@ -1572,6 +1607,7 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir=args.out_dir,
                 default_port=args.port,
                 timeout=args.timeout,
+                ca_file=ca_file,
             )
         )
 

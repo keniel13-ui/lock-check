@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import os
+import socket
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -740,6 +743,304 @@ class LockCheckTests(unittest.TestCase):
         not_aff_out = lc.format_plain(not_aff_record)
         self.assertIn("  Owner: This check found no affected CA certificate in the observed chain.", not_aff_out)
         self.assertNotIn("Support message:", not_aff_out)
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _wait_tcp(port: int, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f"openssl s_server did not listen on 127.0.0.1:{port}")
+
+
+class BenchmarkLocalhostTests(unittest.TestCase):
+    """End-to-end localhost regression suite for all 9 known-answer TLS benchmark cases."""
+
+    _tmp: tempfile.TemporaryDirectory[str]
+    _procs: list[subprocess.Popen[str]] = []
+    _ports: dict[str, int] = {}
+    _roots_bundle: Path
+    _openssl: str
+    _old_ssl_cert_file: str | None = None
+
+    @classmethod
+    def _run_ossl(cls, args: list[str]) -> None:
+        proc = subprocess.run([cls._openssl, *args], capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"openssl failed: {args}\n{proc.stderr}")
+
+    @classmethod
+    def _gen_key(cls, path: Path, kind: str) -> None:
+        if kind == "rsa2048":
+            cls._run_ossl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(path)])
+        elif kind == "rsa4096":
+            cls._run_ossl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:4096", "-out", str(path)])
+        elif kind == "p256":
+            cls._run_ossl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(path)])
+        elif kind == "p384":
+            cls._run_ossl(["ecparam", "-name", "secp384r1", "-genkey", "-noout", "-out", str(path)])
+        else:
+            raise ValueError(kind)
+
+    @classmethod
+    def _make_ca(cls, base: Path, name: str, cert: Path, key: Path) -> Path:
+        d = base / "ca" / name
+        (d / "newcerts").mkdir(parents=True, exist_ok=True)
+        (d / "index.txt").write_text("", encoding="utf-8")
+        (d / "serial").write_text("1000\n", encoding="utf-8")
+        cfg = d / "openssl.cnf"
+        cfg.write_text(
+            f"[ca]\ndefault_ca = CA_default\n[CA_default]\ndir = {d}\n"
+            f"database = $dir/index.txt\nnew_certs_dir = $dir/newcerts\n"
+            f"certificate = {cert}\nprivate_key = {key}\nserial = $dir/serial\n"
+            "default_md = sha256\npolicy = policy_any\nunique_subject = no\ncopy_extensions = copy\n"
+            "[policy_any]\ncountryName = optional\norganizationName = optional\ncommonName = supplied\n"
+            "[v3_inter]\nbasicConstraints = critical, CA:TRUE\n"
+            "keyUsage = critical, digitalSignature, cRLSign, keyCertSign\n"
+            "subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always,issuer\n"
+            "[v3_leaf_localhost]\nbasicConstraints = critical, CA:FALSE\n"
+            "keyUsage = critical, digitalSignature, keyEncipherment\nextendedKeyUsage = serverAuth\n"
+            "subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid,issuer\n"
+            "subjectAltName = DNS:localhost, IP:127.0.0.1\n"
+            "[v3_leaf_wronghost]\nbasicConstraints = critical, CA:FALSE\n"
+            "keyUsage = critical, digitalSignature, keyEncipherment\nextendedKeyUsage = serverAuth\n"
+            "subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid,issuer\n"
+            "subjectAltName = DNS:wrong-host.example.test\n",
+            encoding="utf-8",
+        )
+        return cfg
+
+    @classmethod
+    def _make_root(cls, base: Path, name: str, kind: str, cn: str) -> tuple[Path, Path]:
+        key = base / f"{name}.key"
+        cert = base / f"{name}.pem"
+        ext = base / f"{name}.ext"
+        ext.write_text(
+            "[req]\ndistinguished_name=dn\nx509_extensions=v3_root\nprompt=no\n"
+            f"[dn]\nC=US\nO=LockCheck Benchmark PKI\nCN={cn}\n"
+            "[v3_root]\nbasicConstraints=critical,CA:TRUE\n"
+            "keyUsage=critical,digitalSignature,cRLSign,keyCertSign\n"
+            "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always,issuer\n",
+            encoding="utf-8",
+        )
+        cls._gen_key(key, kind)
+        cls._run_ossl(["req", "-x509", "-new", "-key", str(key), "-out", str(cert), "-days", "3650", "-sha256", "-config", str(ext)])
+        return cert, key
+
+    @classmethod
+    def _sign(
+        cls,
+        base: Path,
+        cfg: Path,
+        name: str,
+        kind: str,
+        cn: str,
+        ext: str,
+        start: str = "20260101000000Z",
+        end: str = "20280101000000Z",
+    ) -> tuple[Path, Path]:
+        key = base / f"{name}.key"
+        csr = base / f"{name}.csr"
+        cert = base / f"{name}.pem"
+        cls._gen_key(key, kind)
+        cls._run_ossl(["req", "-new", "-key", str(key), "-out", str(csr), "-subj", f"/C=US/O=LockCheck Benchmark PKI/CN={cn}"])
+        cls._run_ossl([
+            "ca", "-batch", "-config", str(cfg), "-extensions", ext,
+            "-startdate", start, "-enddate", end, "-in", str(csr), "-out", str(cert), "-notext",
+        ])
+        return cert, key
+
+    @classmethod
+    def _cat(cls, out: Path, files: list[Path]) -> Path:
+        out.write_text("\n".join(p.read_text(encoding="utf-8").strip() for p in files) + "\n", encoding="utf-8")
+        return out
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._openssl = os.environ.get("LOCKCHECK_OPENSSL", lc.DEFAULT_OPENSSL)
+        if not Path(cls._openssl).is_file():
+            raise unittest.SkipTest(f"OpenSSL 3 binary not found: {cls._openssl}")
+        cls._tmp = tempfile.TemporaryDirectory()
+        base = Path(cls._tmp.name)
+        cls._procs = []
+        cls._ports = {}
+
+        root_rsa, root_rsa_k = cls._make_root(base, "root_rsa", "rsa4096", "Bench RSA-4096 Root CA")
+        root_p256, root_p256_k = cls._make_root(base, "root_p256", "p256", "Bench Legacy P-256 Root CA")
+        cls._roots_bundle = cls._cat(base / "roots.pem", [root_rsa, root_p256])
+
+        c_rrsa = cls._make_ca(base, "root_rsa", root_rsa, root_rsa_k)
+        c_rp256 = cls._make_ca(base, "root_p256", root_p256, root_p256_k)
+
+        i_p256, i_p256_k = cls._sign(base, c_rrsa, "i_p256", "p256", "Bench P-256 Intermediate CA", "v3_inter")
+        c_ip256 = cls._make_ca(base, "i_p256", i_p256, i_p256_k)
+
+        i_p384, i_p384_k = cls._sign(base, c_rrsa, "i_p384", "p384", "Bench P-384 Intermediate CA", "v3_inter")
+        c_ip384 = cls._make_ca(base, "i_p384", i_p384, i_p384_k)
+
+        i_rsa, i_rsa_k = cls._sign(base, c_rrsa, "i_rsa", "rsa2048", "Bench RSA Intermediate CA", "v3_inter")
+        c_irsa = cls._make_ca(base, "i_rsa", i_rsa, i_rsa_k)
+
+        xr_p256, xr_p256_k = cls._sign(base, c_rp256, "xr_p256", "p384", "Bench Cross-Signed P-384 Root (by P-256)", "v3_inter")
+        c_xrp256 = cls._make_ca(base, "xr_p256", xr_p256, xr_p256_k)
+        sub_p256, sub_p256_k = cls._sign(base, c_xrp256, "sub_p256", "p384", "Bench P-384 Sub-Intermediate (P256-Cross)", "v3_inter")
+        c_subp256 = cls._make_ca(base, "sub_p256", sub_p256, sub_p256_k)
+
+        xr_rsa, xr_rsa_k = cls._sign(base, c_rrsa, "xr_rsa", "p384", "Bench Cross-Signed P-384 Root (by RSA)", "v3_inter")
+        c_xrrsa = cls._make_ca(base, "xr_rsa", xr_rsa, xr_rsa_k)
+        sub_rsa, sub_rsa_k = cls._sign(base, c_xrrsa, "sub_rsa", "p384", "Bench P-384 Sub-Intermediate (RSA-Cross)", "v3_inter")
+        c_subrsa = cls._make_ca(base, "sub_rsa", sub_rsa, sub_rsa_k)
+
+        i_exp, i_exp_k = cls._sign(
+            base, c_rrsa, "i_exp", "rsa2048", "Bench Expired RSA Intermediate CA", "v3_inter",
+            start="20240101000000Z", end="20250101000000Z",
+        )
+        c_iexp = cls._make_ca(base, "i_exp", i_exp, i_exp_k)
+
+        i_p384_p256, i_p384_p256_k = cls._sign(
+            base, c_rp256, "i_p384_p256", "p384", "Bench P-384 Inter (under Legacy P-256 Root)", "v3_inter"
+        )
+        c_ip384_p256 = cls._make_ca(base, "i_p384_p256", i_p384_p256, i_p384_p256_k)
+
+        l01, k01 = cls._sign(base, c_ip256, "l01", "rsa2048", "localhost", "v3_leaf_localhost")
+        l02, k02 = cls._sign(base, c_ip384, "l02", "p256", "localhost", "v3_leaf_localhost")
+        l03, k03 = cls._sign(base, c_irsa, "l03", "rsa2048", "localhost", "v3_leaf_localhost")
+        l05a, k05a = cls._sign(base, c_subp256, "l05a", "rsa2048", "localhost", "v3_leaf_localhost")
+        l05b, k05b = cls._sign(base, c_subrsa, "l05b", "p256", "localhost", "v3_leaf_localhost")
+        l06, k06 = cls._sign(base, c_iexp, "l06", "rsa2048", "localhost", "v3_leaf_localhost")
+        l07, k07 = cls._sign(base, c_irsa, "l07", "rsa2048", "wrong-host.example.test", "v3_leaf_wronghost")
+        l08, k08 = cls._sign(base, c_ip384_p256, "l08", "rsa2048", "localhost", "v3_leaf_localhost")
+
+        specs = [
+            ("01_p256_ca", l01, k01, cls._cat(base / "c01.pem", [i_p256, root_rsa])),
+            ("02_p384_ca_p256_leaf", l02, k02, cls._cat(base / "c02.pem", [i_p384, root_rsa])),
+            ("03_rsa_chain", l03, k03, cls._cat(base / "c03.pem", [i_rsa, root_rsa])),
+            ("04_incomplete_chain", l03, k03, None),
+            ("05a_cross_signed_p256_root", l05a, k05a, cls._cat(base / "c05a.pem", [sub_p256, xr_p256, root_p256])),
+            ("05b_cross_signed_clean_rsa", l05b, k05b, cls._cat(base / "c05b.pem", [sub_rsa, xr_rsa, root_rsa])),
+            ("06_expired_intermediate", l06, k06, cls._cat(base / "c06.pem", [i_exp, root_rsa])),
+            ("07_wrong_hostname", l07, k07, cls._cat(base / "c07.pem", [i_rsa, root_rsa])),
+            ("08_omitted_p256_root_in_store", l08, k08, cls._cat(base / "c08.pem", [i_p384_p256])),
+        ]
+        try:
+            for cid, leaf, key, chain in specs:
+                port = _find_free_port()
+                cmd = [
+                    cls._openssl, "s_server", "-accept", f"127.0.0.1:{port}",
+                    "-cert", str(leaf), "-key", str(key), "-quiet",
+                ]
+                if chain is not None:
+                    cmd.extend(["-cert_chain", str(chain)])
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+                cls._procs.append(proc)
+                _wait_tcp(port)
+                cls._ports[cid] = port
+        except Exception:
+            cls.tearDownClass()
+            raise
+
+        cls._old_ssl_cert_file = os.environ.get("SSL_CERT_FILE")
+        os.environ["SSL_CERT_FILE"] = str(cls._roots_bundle)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._old_ssl_cert_file is None:
+            os.environ.pop("SSL_CERT_FILE", None)
+        else:
+            os.environ["SSL_CERT_FILE"] = cls._old_ssl_cert_file
+        for proc in cls._procs:
+            proc.terminate()
+        for proc in cls._procs:
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        cls._procs = []
+        if hasattr(cls, "_tmp"):
+            cls._tmp.cleanup()
+
+    def _run_case(self, case_id: str) -> dict[str, object]:
+        ver, ca_file = lc.verify_openssl_binary(self._openssl)
+        trust_index = lc.load_trust_store_index(self._openssl, ca_file)
+        ev_dir = Path(self._tmp.name) / "ev" / case_id
+        fake_plat = lc.PlatformResult(
+            platform="unknown",
+            domain_type="custom_domain",
+            evidence=[],
+            cnames=[],
+            http_status=None,
+            probe_error=None,
+        )
+        with mock.patch("lock_check.probe_platform", return_value=fake_plat):
+            return lc.check_site(
+                f"localhost:{self._ports[case_id]}",
+                openssl_bin=self._openssl,
+                openssl_version=ver,
+                trust_index=trust_index,
+                out_dir=ev_dir,
+                timeout=10,
+            )
+
+    def test_benchmark_01_p256_ca(self) -> None:
+        rec = self._run_case("01_p256_ca")
+        c1 = rec["column1_chrome_2027_03_15"]
+        self.assertEqual(c1["verdict"], "affected")
+        self.assertIn("Bench P-256 Intermediate CA", c1["deciding_cert"]["subject"])
+        self.assertTrue(c1["deciding_cert"]["is_ca"])
+
+    def test_benchmark_02_p384_ca_p256_leaf(self) -> None:
+        rec = self._run_case("02_p384_ca_p256_leaf")
+        c1 = rec["column1_chrome_2027_03_15"]
+        self.assertEqual(c1["verdict"], "not affected")
+        self.assertIn("CA:FALSE", c1["reason"])
+
+    def test_benchmark_03_rsa_chain(self) -> None:
+        rec = self._run_case("03_rsa_chain")
+        self.assertEqual(rec["column1_chrome_2027_03_15"]["verdict"], "not affected")
+
+    def test_benchmark_04_incomplete_chain(self) -> None:
+        rec = self._run_case("04_incomplete_chain")
+        c1 = rec["column1_chrome_2027_03_15"]
+        self.assertEqual(c1["verdict"], "unresolved")
+        self.assertIn("21", c1["verify_return"])
+
+    def test_benchmark_05a_cross_signed_p256_root(self) -> None:
+        rec = self._run_case("05a_cross_signed_p256_root")
+        c1 = rec["column1_chrome_2027_03_15"]
+        self.assertEqual(c1["verdict"], "affected")
+        self.assertIn("Bench Legacy P-256 Root CA", c1["deciding_cert"]["subject"])
+
+    def test_benchmark_05b_cross_signed_clean_rsa(self) -> None:
+        rec = self._run_case("05b_cross_signed_clean_rsa")
+        self.assertEqual(rec["column1_chrome_2027_03_15"]["verdict"], "not affected")
+
+    def test_benchmark_06_expired_intermediate(self) -> None:
+        rec = self._run_case("06_expired_intermediate")
+        c1 = rec["column1_chrome_2027_03_15"]
+        self.assertEqual(c1["verdict"], "unresolved")
+        self.assertIn("10", c1["verify_return"])
+
+    def test_benchmark_07_wrong_hostname(self) -> None:
+        rec = self._run_case("07_wrong_hostname")
+        c1 = rec["column1_chrome_2027_03_15"]
+        self.assertEqual(c1["verdict"], "unresolved")
+        self.assertIn("62", c1["verify_return"])
+
+    def test_benchmark_08_omitted_p256_root_in_store(self) -> None:
+        rec = self._run_case("08_omitted_p256_root_in_store")
+        c1 = rec["column1_chrome_2027_03_15"]
+        self.assertEqual(c1["verdict"], "affected")
+        self.assertEqual(c1["deciding_cert"]["source"], "trust_store")
+        self.assertIn("Bench Legacy P-256 Root CA", c1["deciding_cert"]["subject"])
 
 
 if __name__ == "__main__":
