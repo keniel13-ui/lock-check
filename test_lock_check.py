@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline unit tests for LOCK CHECK v0.2.1 verdict logic, platform detection, owner lines, and support message."""
+"""Offline unit tests and 9-case localhost regressions for LOCK CHECK v0.2.3."""
 
 from __future__ import annotations
 
@@ -743,6 +743,135 @@ class LockCheckTests(unittest.TestCase):
         not_aff_out = lc.format_plain(not_aff_record)
         self.assertIn("  Owner: This check found no affected CA certificate in the observed chain.", not_aff_out)
         self.assertNotIn("Support message:", not_aff_out)
+
+    def test_regression_verify_error_num62_overrides_zero_return_code(self) -> None:
+        """Aethar 1388 input: Verify return code: 0 (ok) plus verify error:num=62 must fail closed."""
+        fake_pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+        fake_stdout = (
+            "CONNECTED(00000005)\n"
+            f"{fake_pem}"
+            "---\n"
+            "Protocol  : TLSv1.3\n"
+            "    Verify return code: 0 (ok)\n"
+        )
+        fake_stderr = "depth=0 CN = other-site.example.test\nverify error:num=62:hostname mismatch\n"
+        fake_proc = subprocess.CompletedProcess(
+            args=["openssl"], returncode=0, stdout=fake_stdout, stderr=fake_stderr
+        )
+        with mock.patch("lock_check.subprocess.run", return_value=fake_proc):
+            connect_ok, pems, verify_ok, verify_msg, _, _, _ = lc.probe_chain(
+                "shop.example", 443, "/usr/local/opt/openssl@3/bin/openssl", 10, ca_file=Path("/dev/null")
+            )
+        self.assertTrue(connect_ok)
+        self.assertEqual(len(pems), 1)
+        self.assertFalse(verify_ok)
+        self.assertIn("62", verify_msg)
+
+        served = [
+            make_cert(index=0, subject="CN=other-site.example.test", issuer="CN=P384 CA", is_ca=False),
+            make_cert(
+                index=1, subject="CN=P384 CA", issuer="CN=Root CA", is_ca=True,
+                key_type="ECDSA", key_bits=384, ec_curve="P-384", ec_oid="secp384r1",
+            ),
+            make_cert(
+                index=2, subject="CN=Root CA", issuer="CN=Root CA", is_ca=True,
+                key_type="RSA", key_bits=4096, ec_curve=None, ec_oid=None,
+            ),
+        ]
+        res = lc.evaluate_chrome_p256_ca(
+            served, [], connect_ok=connect_ok, verify_ok=verify_ok, verify_msg=verify_msg
+        )
+        self.assertEqual(res.verdict, "unresolved")
+
+    def test_regression_later_nonzero_verify_return_code_overrides_first_zero(self) -> None:
+        """Any non-zero Verify return code line in the transcript must fail verification, not just the first."""
+        fake_pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+        fake_stdout = (
+            "CONNECTED(00000005)\n"
+            f"{fake_pem}"
+            "---\n"
+            "Protocol  : TLSv1.3\n"
+            "    Verify return code: 0 (ok)\n"
+            "    Verify return code: 10 (certificate has expired)\n"
+        )
+        fake_proc = subprocess.CompletedProcess(
+            args=["openssl"], returncode=0, stdout=fake_stdout, stderr=""
+        )
+        with mock.patch("lock_check.subprocess.run", return_value=fake_proc):
+            connect_ok, _, verify_ok, verify_msg, _, _, _ = lc.probe_chain(
+                "shop.example", 443, "/usr/local/opt/openssl@3/bin/openssl", 10, ca_file=Path("/dev/null")
+            )
+        self.assertTrue(connect_ok)
+        self.assertFalse(verify_ok)
+        self.assertIn("10", verify_msg)
+
+        served = [
+            make_cert(index=0, subject="CN=shop.example", issuer="CN=RSA CA", is_ca=False, key_type="RSA", key_bits=2048, ec_curve=None, ec_oid=None),
+            make_cert(index=1, subject="CN=RSA CA", issuer="CN=RSA CA", is_ca=True, key_type="RSA", key_bits=4096, ec_curve=None, ec_oid=None),
+        ]
+        res = lc.evaluate_chrome_p256_ca(
+            served, [], connect_ok=connect_ok, verify_ok=verify_ok, verify_msg=verify_msg
+        )
+        self.assertEqual(res.verdict, "unresolved")
+
+    def test_regression_any_verify_error_line_overrides_zero_return_code(self) -> None:
+        """Any 'verify error:' or 'Verification error:' line must override 'Verify return code: 0 (ok)'."""
+        fake_pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+        cases = [
+            ("verify_error_num20", "verify error:num=20:unable to get local issuer certificate\n"),
+            ("verification_error", "Verification error: hostname mismatch\n"),
+        ]
+        for label, err_line in cases:
+            with self.subTest(case=label):
+                fake_stdout = (
+                    "CONNECTED(00000005)\n"
+                    f"{fake_pem}"
+                    "---\n"
+                    "Protocol  : TLSv1.3\n"
+                    "    Verify return code: 0 (ok)\n"
+                )
+                fake_proc = subprocess.CompletedProcess(
+                    args=["openssl"], returncode=0, stdout=fake_stdout, stderr=err_line
+                )
+                with mock.patch("lock_check.subprocess.run", return_value=fake_proc):
+                    connect_ok, _, verify_ok, verify_msg, _, _, _ = lc.probe_chain(
+                        "shop.example", 443, "/usr/local/opt/openssl@3/bin/openssl", 10, ca_file=Path("/dev/null")
+                    )
+                self.assertTrue(connect_ok)
+                self.assertFalse(verify_ok)
+                self.assertNotEqual(verify_msg, "0 (ok)")
+
+    def test_invariant_rule_order_served_p256_ca_stays_affected_on_verify_error(self) -> None:
+        """Rule-order invariant (not a 7b7b474 regression): Rule 2 (served P-256 CA) stays ahead of Rule 4."""
+        fake_pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+        fake_stdout = (
+            "CONNECTED(00000005)\n"
+            f"{fake_pem}"
+            "---\n"
+            "Protocol  : TLSv1.3\n"
+            "    Verify return code: 62 (hostname mismatch)\n"
+        )
+        fake_stderr = "verify error:num=62:hostname mismatch\n"
+        fake_proc = subprocess.CompletedProcess(
+            args=["openssl"], returncode=1, stdout=fake_stdout, stderr=fake_stderr
+        )
+        with mock.patch("lock_check.subprocess.run", return_value=fake_proc):
+            connect_ok, _, verify_ok, verify_msg, _, _, _ = lc.probe_chain(
+                "shop.example", 443, "/usr/local/opt/openssl@3/bin/openssl", 10, ca_file=Path("/dev/null")
+            )
+        self.assertTrue(connect_ok)
+        self.assertFalse(verify_ok)
+
+        served = [
+            make_cert(index=0, subject="CN=other.example", issuer="CN=P256 Inter", is_ca=False, key_type="ECDSA", key_bits=384, ec_curve="P-384", ec_oid="secp384r1"),
+            make_cert(index=1, subject="CN=P256 Inter", issuer="CN=Root CA", is_ca=True, key_type="ECDSA", key_bits=256, ec_curve="P-256", ec_oid="prime256v1"),
+        ]
+        res = lc.evaluate_chrome_p256_ca(
+            served, [], connect_ok=connect_ok, verify_ok=verify_ok, verify_msg=verify_msg
+        )
+        self.assertEqual(res.verdict, "affected")
+        self.assertIsNotNone(res.deciding_cert)
+        self.assertEqual(res.deciding_cert["subject"], "CN=P256 Inter")
 
 
 def _find_free_port() -> int:

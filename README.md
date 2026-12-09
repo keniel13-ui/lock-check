@@ -1,4 +1,4 @@
-# LOCK CHECK v0.2.2
+# LOCK CHECK v0.2.3
 
 Type one website, get two strictly separate TLS checks, a deterministic website platform check, a plain-English owner line, a copyable provider support message on affected chains, and saved timestamped evidence (`0` LLM calls, Python 3 standard library only):
 
@@ -55,7 +55,7 @@ Raw served PEM chains, per-site JSON receipts, and per-run summary receipts (`ru
 - Chrome Root Program announcement (CCADB public list, Dec 3, 2026): `https://groups.google.com/a/ccadb.org/g/public/c/E4M_IG6VT_o`
 - Chrome Security Team blog (Dec 3, 2026): `https://blog.google/security/keeping-https-connections-safe-in-chrome/`
 
-## Scope Boundary (v0.2.2)
+## Scope Boundary (v0.2.3)
 Point-in-time read-only TLS (with strict hostname/IP verification and a single consistent CA trust store honoring `SSL_CERT_FILE`), HTTP response header, and DNS CNAME inspection from the machine running the script. A platform can use different CAs for different customers, custom domains vs. platform subdomains, or regions; checking a small set of sites gives point-in-time examples, not a blanket platform-wide verdict. Out of scope: banks' safety assessments, blockchains, Firefox policy.
 
 ## License

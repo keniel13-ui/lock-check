@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-LOCK CHECK v0.2.2 — Chrome March 15, 2027 ECDSA P-256 CA checker + TLS 1.3 ML-KEM probe
+LOCK CHECK v0.2.3 — Chrome March 15, 2027 ECDSA P-256 CA checker + TLS 1.3 ML-KEM probe
 + deterministic website platform detector (HTTP headers + DNS CNAME, 0 AI calls).
 
 Rule announcement: https://blog.google/security/keeping-https-connections-safe-in-chrome/
@@ -467,7 +467,7 @@ def probe_http_headers(
         conn: http.client.HTTPSConnection | None = None
         try:
             conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
-            conn.request(method, "/", headers={"User-Agent": "lock-check/0.2.2", "Host": host})
+            conn.request(method, "/", headers={"User-Agent": "lock-check/0.2.3", "Host": host})
             resp = conn.getresponse()
             status = resp.status
             hdrs = _normalize_headers(resp.getheaders())
@@ -1092,6 +1092,33 @@ def evaluate_chrome_p256_ca(
     )
 
 
+def parse_verify_status(combined: str) -> tuple[bool, str]:
+    """
+    Parse OpenSSL s_client verification output fail-closed:
+    verification fails if ANY 'verify error:' / 'Verification error:' line appears,
+    ANY 'Verify return code:' line is non-zero, or no 'Verify return code:' line is present.
+    """
+    return_codes = re.findall(r"Verify return code:\s*(\d+)(?:\s*\(([^)]*)\))?", combined)
+    nonzero_codes = [(code, (desc or "").strip()) for code, desc in return_codes if code != "0"]
+    error_lines = [
+        ln.strip()
+        for ln in combined.splitlines()
+        if re.search(r"verif(?:y|ication)\s+error:", ln, re.I)
+    ]
+
+    if nonzero_codes:
+        code, desc = nonzero_codes[0]
+        return False, f"{code} ({desc})" if desc else code
+    if error_lines:
+        return False, error_lines[0]
+    if not return_codes:
+        return False, "missing verify return code"
+
+    code, desc = return_codes[0]
+    desc = (desc or "").strip()
+    return True, f"{code} ({desc})" if desc else code
+
+
 def probe_chain(
     host: str,
     port: int,
@@ -1137,9 +1164,7 @@ def probe_chain(
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
     pems = PEM_RE.findall(combined)
 
-    m_ver = re.search(r"Verify return code:\s*(\d+)\s*\(([^)]*)\)", combined)
-    verify_ok = bool(m_ver and m_ver.group(1) == "0")
-    verify_msg = f"{m_ver.group(1)} ({m_ver.group(2)})" if m_ver else "missing verify return code"
+    verify_ok, verify_msg = parse_verify_status(combined)
 
     m_proto = re.search(r"^\s*Protocol\s*:\s*([^\s\n]+)", combined, re.M)
     protocol = m_proto.group(1).strip() if m_proto else None
@@ -1543,7 +1568,7 @@ def format_run_summary(summary: dict[str, Any]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "LOCK CHECK v0.2.2: Chrome March 15, 2027 P-256 CA check + TLS 1.3 ML-KEM probe "
+            "LOCK CHECK v0.2.3: Chrome March 15, 2027 P-256 CA check + TLS 1.3 ML-KEM probe "
             "+ deterministic website platform detector."
         )
     )
