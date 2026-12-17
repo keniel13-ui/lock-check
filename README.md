@@ -60,3 +60,48 @@ Point-in-time read-only TLS (with strict hostname/IP verification and a single c
 
 ## License
 MIT License — see [LICENSE](LICENSE).
+
+## Pinned Chrome Root Store checker
+
+```bash
+python3 chrome_root_check.py primaworkflows.com keniel13-ui.github.io
+python3 -m unittest -v test_chrome_root_check.py
+```
+
+This separate entry point evaluates the March 15, 2027 Chrome 164+ rule.
+Its only network operation is a TLS handshake to port 443 on either of the
+two named hosts. The existing combined CLI retains its legacy behavior;
+use this entry point when a pinned Chrome Root Store result is required.
+
+The checked-in Chromium files are from commit
+[`68d93a7795a77d0052e8eeebbc86e2cd49c7a7e3`](https://chromium.googlesource.com/chromium/src/+/68d93a7795a77d0052e8eeebbc86e2cd49c7a7e3/net/data/ssl/chrome_root_store/).
+The checker validates both file digests, then pairs only `trust_anchors`
+fingerprints in the textproto with their exact certificates. It uses OpenSSL
+3.x with that isolated trust store, the served certificates, hostname and
+server-purpose checks. It evaluates every authority on the resulting path,
+including the anchor when absent from the served chain. Served key types are
+reported separately even if the path does not verify. Leaf expiry is a
+separate UTC timestamp, signed seconds remaining, and a strict under-30-days
+flag. There is no combined result with the post-quantum check.
+
+The binary must identify itself as OpenSSL 3.x. LibreSSL and other OpenSSL
+major versions are refused before any TLS collection; the CLI exits with
+status 2 instead of emitting an `unresolved` certificate result.
+
+An expired leaf alone does not erase a proven P-256 authority finding (C7).
+Only when ordinary verification fails solely with leaf-expiry error 10 at
+depth 0 does the checker retry the cryptographic path without OpenSSL's time
+checks. It then checks every selected authority's validity dates at the original
+observation time. Only a P-256 authority can produce `affected` through this
+exception, and `connection_error` retains the original expiry error. A clean
+authority path with an expired, future, or unreadable-date leaf remains
+`unresolved` (E1). Hostname, signature, purpose, pinned-root identity and
+Chrome-constraint checks still apply to the retry.
+
+This is not a reproduction of Chrome's verifier. It does not fetch missing
+intermediates, trust locally installed roots, or evaluate Chrome-specific
+root constraints/CT or revocation. It reports `unresolved` if the chosen
+root carries extra Chrome constraints or OpenSSL's displayed chain cannot
+be mapped unambiguously to certificates. The snapshot is a pin, not a claim
+about which data Chrome will ship on the policy date. The Chromium license
+notice accompanies the vendored data.
