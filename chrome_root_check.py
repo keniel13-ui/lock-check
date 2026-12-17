@@ -63,6 +63,13 @@ def run(openssl, args, *, pem=None, timeout=15):
                           env={**os.environ, "LC_ALL": "C"})
 
 
+def require_openssl3(openssl):
+    result = run(openssl, ["version"])
+    version = result.stdout.strip() or result.stderr.strip()
+    if result.returncode or not version.startswith("OpenSSL 3."):
+        raise RuntimeError(f"Refusing non-OpenSSL-3 binary ({openssl}): {version}")
+
+
 def name(openssl, pem):
     p = run(openssl, ["x509", "-noout", "-subject", "-nameopt", "RFC2253"], pem=pem)
     if p.returncode or not p.stdout.startswith("subject="):
@@ -70,7 +77,7 @@ def name(openssl, pem):
     return p.stdout.split("=", 1)[1].strip()
 
 
-def verified_path(host, pems, anchors, openssl, now):
+def verified_path(host, pems, anchors, openssl, now, *, check_time=True):
     leaf = pems[0]
     san = run(openssl, ["x509", "-noout", "-ext", "subjectAltName"], pem=leaf)
     if san.returncode or not re.search(r"(?:^|[\s,])DNS:", san.stdout):
@@ -81,7 +88,8 @@ def verified_path(host, pems, anchors, openssl, now):
     pool.update({key: value[0] for key, value in anchors.items()})
     flags = ["verify", "-trusted", "roots.pem", "-no-CAfile", "-no-CApath",
              "-no-CAstore", "-purpose", "sslserver", "-verify_hostname", host,
-             "-attime", str(int(now.timestamp())), "-show_chain", "-nameopt", "RFC2253"]
+             "-show_chain", "-nameopt", "RFC2253"]
+    flags += ["-attime", str(int(now.timestamp()))] if check_time else ["-no_check_time"]
     with tempfile.TemporaryDirectory() as d:
         folder = Path(d)
         def put(filename, values):
@@ -94,8 +102,8 @@ def verified_path(host, pems, anchors, openssl, now):
             flags += ["-untrusted", put("served.pem", intermediates)]
         result = run(openssl, [*flags, put("leaf.pem", [leaf])])
     if result.returncode:
-        reason = result.stderr.strip().splitlines()
-        return [], reason[0] if reason else "No verified path to a pinned Chrome root"
+        errors = re.findall(r"^error \d+ at \d+ depth lookup:.*$", result.stderr, re.M)
+        return [], "; ".join(errors) or result.stderr.strip() or "No verified path to a pinned Chrome root"
     rows = re.findall(r"^depth=(\d+):\s*(.+?)( \(untrusted\))?\s*$", result.stdout, re.M)
     if len(rows) < 2 or [int(row[0]) for row in rows] != list(range(len(rows))) or rows[-1][2]:
         return [], "Verification did not identify a complete authority path"
@@ -119,8 +127,23 @@ def cert_evidence(openssl, pem, source, i):
     c = parse_pem_cert(pem, openssl, source=source, index=i)
     return {"subject": c.subject, "sha256": fingerprint(pem), "key_type": c.key_type,
             "curve": c.ec_curve or c.ec_oid, "is_p256": c.is_p256,
-            "is_ca": c.is_ca, "parsed": c.parse_ok, "not_after": c.not_after,
+            "is_ca": c.is_ca, "parsed": c.parse_ok,
+            "not_before": c.not_before, "not_after": c.not_after,
             "source": source}
+
+
+def validity_error(cert, now, label):
+    try:
+        start, end = (ssl.cert_time_to_seconds(cert[key]) for key in ("not_before", "not_after"))
+        if start >= end:
+            raise ValueError("Invalid validity interval")
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return f"{label} validity dates are missing or unreadable"
+    if now.timestamp() < start:
+        return f"{label} certificate is not yet valid"
+    if now.timestamp() >= end:
+        return f"{label} certificate has expired"
+    return None
 
 
 def expiry(cert, now):
@@ -136,19 +159,43 @@ def expiry(cert, now):
 
 
 def evaluate(host, pems, anchors, openssl, now):
+    # Configuration failures must not masquerade as certificate verdicts.
+    require_openssl3(openssl)
     verdict, reason, path = "unresolved", "No leaf certificate received", []
+    connection_error = None
     served = []
     try:
         served = [cert_evidence(openssl, pem, "served", i) for i, pem in enumerate(pems)]
         if pems:
             verified, reason = verified_path(host, pems, anchors, openssl, now)
+            leaf_error = validity_error(served[0], now, "Leaf")
+            expired_leaf_only = (not verified and leaf_error == "Leaf certificate has expired"
+                                 and re.findall(r"error (\d+) at (\d+) depth lookup:", reason or "")
+                                 == [("10", "0")])
+            if expired_leaf_only:
+                connection_error = reason
+                # C7: prove signatures, hostname, purpose and pinned-root identity
+                # despite leaf expiry. Recheck EVERY authority's dates below at
+                # the original clock before accepting this limited evidence.
+                verified, reason = verified_path(host, pems, anchors, openssl, now, check_time=False)
             sent = {c["sha256"] for c in served}
             path = [cert_evidence(openssl, pem, "served" if fingerprint(pem) in sent
                                   else "pinned_chrome_root", i) for i, pem in enumerate(verified)]
-            if path and all(c["parsed"] and c["is_ca"] for c in path[1:]):
+            authority_error = next((error for i, cert in enumerate(path[1:], 1)
+                                    if (error := validity_error(cert, now, f"Authority at depth {i}"))), None)
+            if path and authority_error:
+                reason = authority_error
+            elif path and leaf_error and not expired_leaf_only:
+                reason = leaf_error
+            elif path and all(c["parsed"] and c["is_ca"] for c in path[1:]):
                 affected = any(c["is_p256"] for c in path[1:])
-                verdict = "affected" if affected else "not affected"
-                reason = "P-256 authority on verified path" if affected else "No P-256 authority on verified path"
+                if expired_leaf_only and not affected:
+                    # E1: this exception can establish affected, never a clean
+                    # verdict for a connection whose leaf has expired.
+                    reason = connection_error
+                else:
+                    verdict = "affected" if affected else "not affected"
+                    reason = "P-256 authority on verified path" if affected else "No P-256 authority on verified path"
             elif path:
                 reason = "At least one verified authority's key or CA role could not be read"
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
@@ -156,6 +203,7 @@ def evaluate(host, pems, anchors, openssl, now):
     return {"host": host, "chromium_commit": CHROMIUM_COMMIT,
             "observed_at_utc": now.isoformat().replace("+00:00", "Z"),
             "chrome_164_2027_03_15": {"verdict": verdict, "reason": reason,
+                                      "connection_error": connection_error,
                                       "verified_path": path, "served_certificates": served},
             "leaf_expiry": expiry(served[0] if served else None, now)}
 
@@ -163,6 +211,7 @@ def evaluate(host, pems, anchors, openssl, now):
 def inspect(host, anchors, openssl, timeout):
     if host not in TARGETS:
         raise ValueError("Target is outside this checker’s two-host scope")
+    require_openssl3(openssl)
     now = dt.datetime.now(UTC).replace(microsecond=0)
     try:
         result = run(openssl, ["s_client", "-connect", f"{host}:443", "-servername", host,
@@ -191,7 +240,10 @@ def main(argv=None):
         anchors = load_anchors()
     except (OSError, ValueError) as exc:
         parser.exit(2, f"Cannot read pinned Chrome Root Store: {exc}\n")
-    records = [inspect(host, anchors, args.openssl, args.timeout) for host in args.hosts]
+    try:
+        records = [inspect(host, anchors, args.openssl, args.timeout) for host in args.hosts]
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        parser.exit(2, f"Cannot run Chrome root check: {exc}\n")
     print(json.dumps(records[0] if len(records) == 1 else records, indent=2))
     return 0
 

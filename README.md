@@ -84,6 +84,20 @@ reported separately even if the path does not verify. Leaf expiry is a
 separate UTC timestamp, signed seconds remaining, and a strict under-30-days
 flag. There is no combined result with the post-quantum check.
 
+The binary must identify itself as OpenSSL 3.x. LibreSSL and other OpenSSL
+major versions are refused before any TLS collection; the CLI exits with
+status 2 instead of emitting an `unresolved` certificate result.
+
+An expired leaf alone does not erase a proven P-256 authority finding (C7).
+Only when ordinary verification fails solely with leaf-expiry error 10 at
+depth 0 does the checker retry the cryptographic path without OpenSSL's time
+checks. It then checks every selected authority's validity dates at the original
+observation time. Only a P-256 authority can produce `affected` through this
+exception, and `connection_error` retains the original expiry error. A clean
+authority path with an expired, future, or unreadable-date leaf remains
+`unresolved` (E1). Hostname, signature, purpose, pinned-root identity and
+Chrome-constraint checks still apply to the retry.
+
 This is not a reproduction of Chrome's verifier. It does not fetch missing
 intermediates, trust locally installed roots, or evaluate Chrome-specific
 root constraints/CT or revocation. It reports `unresolved` if the chosen
